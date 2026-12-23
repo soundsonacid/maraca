@@ -1,0 +1,283 @@
+//! The loaded crates. Each has a compiler session that lives as long as the server.
+
+use crate::overlay::Overlay;
+use crate::project::{self, Found};
+use crate::json::{Json, object};
+use driver::{Change, Diagnostic, Session, Tests};
+use engine::Mode;
+use limits::{CompilationConfig, EffortConfig};
+use mir_library::Layouts;
+use pool::Pool;
+use resolve::Interface;
+
+pub struct Crate {
+    pub root: String,
+    pub session: Box<Session>,
+    found: Found,
+    /// Their positions, which all come before its own.
+    deps: Vec<usize>,
+    /// What its dependents see: those of its last version with no errors in its declarations.
+    interfaces: Option<(Interface, Layouts)>,
+    /// Why its files can't be loaded, with the path of the one at fault.
+    pub load_error: Option<(String, String)>,
+    /// From the last check that got past the syntax.
+    pub errors: Vec<Diagnostic>,
+    /// From the last check, if it did not.
+    pub syntax_errors: Vec<Diagnostic>,
+    /// Whether a file of its own is open, so that its bodies are checked.
+    is_shown: bool,
+    is_stale: bool,
+}
+
+pub struct Crates {
+    /// Each comes after its dependencies.
+    pub all: Vec<Crate>,
+    rattle: String,
+    pool: Pool,
+}
+
+impl Crates {
+    pub fn new(rattle: &str, threads: usize) -> Crates {
+        Crates { all: Vec::new(), rattle: String::from(rattle), pool: Pool::new(threads) }
+    }
+
+    pub fn rattle(&self) -> &str {
+        self.rattle.as_str()
+    }
+
+    /// The folder that has the standard library.
+    pub fn library(&self) -> String {
+        format!("{}/library/", self.rattle)
+    }
+
+    /// Loads the crate that has this file, if it isn't loaded.
+    pub fn show(&mut self, path: &str, files: &Overlay) {
+        if let Some((position, _)) = self.module_of(path) {
+            let it = &mut self.all[position];
+            it.is_stale |= !it.is_shown;
+            it.is_shown = true;
+            return;
+        }
+        let found = project::crate_of(path, &self.rattle);
+        if let Some(position) = self.add(&found, files, &mut Vec::new()) {
+            self.all[position].is_shown = true;
+            self.all[position].is_stale = true;
+        }
+    }
+
+    /// Gives `None` for a crate that depends on itself.
+    fn add(&mut self, found: &Found, files: &Overlay, open: &mut Vec<String>) -> Option<usize> {
+        if let Some(position) = self.all.iter().position(|it| it.root == found.root) {
+            return Some(position);
+        }
+        if open.contains(&found.root) {
+            return None;
+        }
+        open.push(found.root.clone());
+
+        let mut deps = Vec::new();
+        for (folder, name) in &found.deps {
+            if let Some(below) = project::crate_at(folder, name, &self.rattle)
+                && let Some(position) = self.add(&below, files, open)
+            {
+                // One that had no dependents until now has made no interface.
+                let it = &mut self.all[position];
+                it.is_stale |= it.interfaces.is_none();
+                deps.push(position);
+            }
+        }
+        open.pop();
+
+        let (limits, effort) = (CompilationConfig::default(), EffortConfig::default());
+        let tests = if found.root.starts_with(&self.library()) { Tests::Erased } else { Tests::Kept };
+        let mut session = Box::new(Session::with_tests(
+            tests,
+            Mode::Incremental,
+            &found.name,
+            limits,
+            effort,
+            Vec::new(),
+            &[],
+        ));
+        session.set_may_be_library(found.is_library);
+        session.set_features(found.features.clone());
+        session.set_edition(found.edition);
+        session.set_variables(found.variables.clone());
+
+        let mut new = Crate {
+            root: found.root.clone(),
+            found: found.clone(),
+            session,
+            deps,
+            interfaces: None,
+            load_error: None,
+            errors: Vec::new(),
+            syntax_errors: Vec::new(),
+            is_shown: false,
+            is_stale: true,
+        };
+        new.load(files, &self.pool);
+        self.all.push(new);
+        Some(self.all.len() - 1)
+    }
+
+    /// What `launch.py` builds to run a crate: those below it, and then itself.
+    pub fn plan(&self, position: usize) -> Json {
+        let mut wanted = vec![position];
+        let mut next = 0;
+        while next < wanted.len() {
+            for &below in &self.all[wanted[next]].deps {
+                if !wanted.contains(&below) {
+                    wanted.push(below);
+                }
+            }
+            next += 1;
+        }
+        wanted.sort_unstable();
+        Json::List(wanted.iter().map(|it| self.planned(&self.all[*it])).collect())
+    }
+
+    fn planned(&self, it: &Crate) -> Json {
+        let texts = |all: &[String]| Json::List(all.iter().map(|it| Json::text(it.as_str())).collect());
+        let deps: Vec<String> = it.deps.iter().map(|it| self.all[*it].found.name.clone()).collect();
+        let mut variables = Vec::new();
+        for (name, value) in &it.found.variables {
+            variables.push(Json::List(vec![Json::text(name.as_str()), Json::text(value.as_str())]));
+        }
+        object(vec![
+            ("name", Json::text(it.found.name.as_str())),
+            ("root", Json::text(it.root.as_str())),
+            ("deps", texts(&deps)),
+            ("edition", it.found.edition.map_or(Json::Null, |it| Json::Number(it as i64))),
+            ("features", texts(&it.found.features)),
+            ("variables", Json::List(variables)),
+        ])
+    }
+
+    /// The crate and the module that a file has.
+    pub fn module_of(&self, path: &str) -> Option<(usize, usize)> {
+        for (position, it) in self.all.iter().enumerate() {
+            if let Some(module) = it.session.modules().iter().position(|it| it.path() == path) {
+                return Some((position, module));
+            }
+        }
+        None
+    }
+
+    /// Reads a file again after it has changed. One that no crate has may be a module that one lacked.
+    pub fn read_again(&mut self, path: &str, files: &Overlay) {
+        match self.module_of(path) {
+            Some((position, module)) => {
+                let it = &mut self.all[position];
+                it.is_stale = true;
+                if it.load_error.is_some()
+                    || it.session.read_again(files, &it.root, module) == Change::Structure
+                {
+                    it.load(files, &self.pool);
+                }
+            }
+            None => {
+                for it in &mut self.all {
+                    if let Some(folder) = project::parent(&it.root)
+                        && path.starts_with(&format!("{folder}/"))
+                    {
+                        it.is_stale = true;
+                        it.load(files, &self.pool);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives a crate a text that its file never had, to ask about it. Set the real one afterwards, and call
+    /// [`Self::read_again`].
+    pub fn try_out(&mut self, path: &str, files: &Overlay) {
+        self.read_again(path, files);
+        if let Some((position, _)) = self.module_of(path) {
+            // Its errors are the made-up text's.
+            let _ = self.all[position].session.resolve(&self.pool);
+        }
+    }
+
+    /// Checks each crate that an edit has reached, and says which those are.
+    pub fn check(&mut self) -> Vec<usize> {
+        let mut checked = Vec::new();
+        for position in 0..self.all.len() {
+            let Some((types, layouts)) = self.interfaces_below(position) else {
+                continue;
+            };
+            let has_dependents = self.all.iter().any(|it| it.deps.contains(&position));
+            let it = &mut self.all[position];
+            it.session.set_interfaces(types);
+            it.session.set_layouts(&layouts);
+            if it.load_error.is_some() || !(it.is_stale || it.session.is_edited()) {
+                continue;
+            }
+            it.is_stale = false;
+            it.check(has_dependents, &self.pool);
+            checked.push(position);
+        }
+        checked
+    }
+
+    /// Gives `None` if one of them has never had an interface.
+    fn interfaces_below(&self, position: usize) -> Option<(Vec<Interface>, Vec<Layouts>)> {
+        let (mut types, mut layouts) = (Vec::new(), Vec::new());
+        for &below in &self.all[position].deps {
+            let (its_types, its_layouts) = self.all[below].interfaces.as_ref()?;
+            types.push(its_types.clone());
+            layouts.push(its_layouts.clone());
+        }
+        Some((types, layouts))
+    }
+}
+
+impl Crate {
+    pub fn name(&self) -> &str {
+        self.found.name.as_str()
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.is_shown
+    }
+
+    fn load(&mut self, files: &Overlay, pool: &Pool) {
+        let mut outcome = self.session.load(files, &self.root, pool);
+        if outcome.is_ok() {
+            outcome = self.session.load_asked(files, &self.root, pool);
+        }
+        self.load_error = match outcome {
+            Ok(()) => None,
+            Err((path, error)) => {
+                let message = cli::messages::load_error(&path, &error);
+                Some((path, message))
+            }
+        };
+    }
+
+    fn check(&mut self, has_dependents: bool, pool: &Pool) {
+        let mut found = Vec::new();
+        if has_dependents || !self.is_shown {
+            match self.session.interface(pool) {
+                Ok(types) => match self.session.codegen_interface(pool) {
+                    Ok(layouts) => self.interfaces = Some((types, Layouts::Made(layouts))),
+                    Err(errors) => found = errors,
+                },
+                Err(errors) => found = errors,
+            }
+        }
+        if self.is_shown
+            && let Err(errors) = self.session.check(pool)
+        {
+            found = errors;
+        }
+
+        // With any of these, nothing else was looked at, so the older errors stand.
+        if found.iter().any(|it| matches!(it.error(), driver::Error::Syntax(_))) {
+            self.syntax_errors = found;
+        } else {
+            self.syntax_errors = Vec::new();
+            self.errors = found;
+        }
+    }
+}

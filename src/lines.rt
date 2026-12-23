@@ -1,0 +1,71 @@
+//! Positions in a text, as the editor counts them.
+
+use crate::json::{Json, object};
+use base::Span;
+
+pub struct Lines<'a> {
+    text: &'a str,
+    /// Where each line starts.
+    starts: Vec<usize>,
+    /// Whether the client counts a line's columns in bytes, and not in units of UTF-16.
+    is_utf8: bool,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(text: &'a str, is_utf8: bool) -> Lines<'a> {
+        let mut starts = vec![0];
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(index + 1);
+            }
+        }
+        Lines { text, starts, is_utf8 }
+    }
+
+    pub fn line_of(&self, offset: usize) -> usize {
+        self.starts.partition_point(|it| *it <= offset) - 1
+    }
+
+    pub fn position(&self, offset: usize) -> Json {
+        let (line, column) = self.columns(offset);
+        object(vec![("line", Json::count(line)), ("character", Json::count(column))])
+    }
+
+    /// The line and the column.
+    pub fn columns(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.text.len());
+        let line = self.line_of(offset);
+        let before = self.text.get(self.starts[line]..offset).unwrap_or("");
+        let column = if self.is_utf8 {
+            before.len()
+        } else {
+            before.chars().map(|it| it.len_utf16()).sum::<usize>()
+        };
+        (line, column)
+    }
+
+    pub fn range(&self, start: usize, end: usize) -> Json {
+        object(vec![("start", self.position(start)), ("end", self.position(end))])
+    }
+
+    pub fn span(&self, span: Span) -> Json {
+        let start = span.start() as usize;
+        self.range(start, start + span.len() as usize)
+    }
+
+    /// The reverse of `position`. A column past the line's end stands for that end.
+    pub fn offset(&self, position: &Json) -> Option<usize> {
+        let line = position.get("line").as_usize()?;
+        let wanted = position.get("character").as_usize()?;
+        let start = *self.starts.get(line)?;
+        let (mut offset, mut column) = (start, 0);
+        for it in self.text.get(start..)?.chars() {
+            if column >= wanted || it == '\n' {
+                break;
+            }
+            column += if self.is_utf8 { it.len_utf8() } else { it.len_utf16() };
+            offset += it.len_utf8();
+        }
+        Some(offset)
+    }
+}

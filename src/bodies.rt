@@ -1,0 +1,131 @@
+//! The items that a file has, those inside its functions included, and what the checker knows of their bodies.
+//!
+//! The compiler keeps an item that is inside a body, or that a macro makes, in a text of its own. Every span
+//! that leaves this module is in the file.
+
+use crate::meaning::part;
+use base::{ItemId, Span};
+use driver::{BodyTypes, Module, Session};
+use std::collections::HashMap;
+use syntax::KeptItem;
+use types::{Head, Ty};
+
+pub struct Place {
+    pub id: ItemId,
+    pub item: KeptItem,
+    /// What a macro wrote itself is at the macro's call.
+    pub span: Span,
+    /// Whether a macro made it, so that the file has other text there.
+    pub is_made: bool,
+    /// The positions of the expansions that lead from the item's text to the file.
+    pub through: Vec<usize>,
+}
+
+/// Those of a module's file.
+pub fn places(session: &Session, module: &Module) -> Vec<Place> {
+    let (mut all, text) = (Vec::new(), module.source().as_str());
+    add(session, module.id(), text, Vec::new(), &mut all);
+    // Each comes after the one that it is in.
+    let mut known: HashMap<ItemId, Vec<usize>> = HashMap::new();
+    for (index, it) in session.expansions().iter().enumerate() {
+        let mut through = vec![index];
+        if it.parent != module.id() {
+            match known.get(&it.parent) {
+                Some(outer) => through.extend_from_slice(outer),
+                None => continue,
+            }
+        }
+        known.insert(it.id, through.clone());
+        add(session, it.id, text, through, &mut all);
+    }
+    all
+}
+
+fn add(session: &Session, file: ItemId, text: &str, through: Vec<usize>, all: &mut Vec<Place>) {
+    let mut last = None;
+    for (id, item) in session.items_in(file) {
+        // An impl is followed by the methods that it inherits, which have its text.
+        let own = item.item().span();
+        if last == Some(own) {
+            continue;
+        }
+        last = Some(own);
+        let span = out_of(session, &through, own);
+        let is_made = !through.is_empty() && part(text, span) != Some(item.item().written().as_str());
+        all.push(Place { id, item, span, is_made, through: through.clone() });
+    }
+}
+
+/// How a text of the compiler's leads to a file: that file's module, and the expansions on the way.
+pub fn way_from(session: &Session, mut file: ItemId) -> Option<(usize, Vec<usize>)> {
+    let mut through = Vec::new();
+    loop {
+        if let Some(module) = session.modules().iter().position(|it| it.id() == file) {
+            return Some((module, through));
+        }
+        let index = session.expansions().iter().position(|it| it.id == file)?;
+        through.push(index);
+        file = session.expansions()[index].parent;
+    }
+}
+
+/// Moves a span to the file.
+pub fn out_of(session: &Session, through: &[usize], mut span: Span) -> Span {
+    for &index in through {
+        let it = &session.expansions()[index];
+        let in_item = it.origins.trace(it.file.file().input(), span).in_item;
+        span = Span::new(it.span.start() + in_item.start(), in_item.len());
+    }
+    span
+}
+
+pub fn holds(outer: Span, inner: Span) -> bool {
+    outer.start() <= inner.start() && inner.start() + inner.len() <= outer.start() + outer.len()
+}
+
+/// An item's body with its types, in which there may be errors.
+pub struct Body<'a> {
+    pub session: &'a Session,
+    pub id: ItemId,
+    pub types: BodyTypes,
+    through: Vec<usize>,
+}
+
+impl<'a> Body<'a> {
+    pub fn of(session: &'a Session, place: &Place) -> Option<Body<'a>> {
+        let types = session.types_in(place.id)?;
+        Some(Body { session, id: place.id, types, through: place.through.clone() })
+    }
+
+    /// Moves a span of the typed tree to the file.
+    pub fn placed(&self, span: Span) -> Span {
+        let span = match &self.types.expansion {
+            Some(it) => {
+                let in_item = it.origins.trace(it.file.file().input(), span).in_item;
+                Span::new(it.span.start() + in_item.start(), in_item.len())
+            }
+            None => span,
+        };
+        out_of(self.session, &self.through, span)
+    }
+
+    /// A type as the source would write it.
+    pub fn name_of(&self, ty: Ty) -> Option<String> {
+        let inference = &self.types.inference.inner;
+        if let Head::Closure(_) = inference.head(ty)
+            && let Some(signature) = inference.children(ty).first()
+            && let Some((result, parameters)) = inference.children(*signature).split_first()
+        {
+            let mut names = Vec::new();
+            for it in parameters {
+                names.push(self.name_of(*it)?);
+            }
+            let result = self.name_of(*result)?;
+            let result = if result == "()" { String::new() } else { format!(" -> {result}") };
+            return Some(format!("impl Fn({}){result}", names.join(", ")));
+        }
+        let name = typeck::name_of_type(self.session.items(), inference, self.id, ty)?;
+        // The allocator and the hasher that nearly every type has.
+        Some(name.replace(", Global>", ">").replace(", RandomState>", ">"))
+    }
+}

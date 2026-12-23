@@ -1,0 +1,18 @@
+Maraca
+
+An unofficial language server for Rattle. It is not made or endorsed by Anthropic.
+
+It includes parts of Rattle (https://github.com/anthropics/rattle), Copyright 2026 Anthropic PBC, under the
+Apache License 2.0. compiler.patch has lines of its compiler, with our changes. A packed extension has its
+grammar for AnTT, antt/editors/antt.tmLanguage.json, unchanged. Rattle's notice says:
+
+    Rattle
+    Copyright 2026 Anthropic PBC
+
+    This product includes software developed at Anthropic PBC.
+
+A packed extension also has the server, which has much of Rattle's compiler and standard library in it. Rattle's own
+notices are therefore beside it, as rattle-notice.txt and rattle-notice-third-party.txt. The folders that those name
+are in Rattle's repository.
+
+A packed extension has npm packages, each with its own license in node_modules/.

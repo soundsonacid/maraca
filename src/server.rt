@@ -1,0 +1,592 @@
+//! The protocol: what each message asks for.
+
+use crate::actions;
+use crate::antt;
+use crate::attributes;
+use crate::completion;
+use crate::crates::Crates;
+use crate::cursor;
+use crate::diagnostics;
+use crate::expand;
+use crate::hierarchy;
+use crate::hints;
+use crate::json::{Json, object};
+use crate::lens;
+use crate::lines::Lines;
+use crate::meaning::{Found, Meaning, Reader, part};
+use crate::overlay::Overlay;
+use crate::project;
+use crate::references;
+use crate::signature;
+use crate::source;
+use crate::structure;
+use crate::tokens;
+use crate::transport::{Inbox, send};
+use crate::uri;
+use base::Span;
+use syntax::TokenKind;
+
+const METHOD_NOT_FOUND: i64 = -32601;
+const REQUEST_FAILED: i64 = -32803;
+
+pub struct Server {
+    files: Overlay,
+    crates: Crates,
+    is_utf8: bool,
+    /// Whether the editor can move through the places in a completion.
+    has_snippets: bool,
+    /// The files whose errors the editor shows now.
+    marked: Vec<String>,
+}
+
+impl Server {
+    pub fn new(rattle: &str, threads: usize) -> Server {
+        Server {
+            files: Overlay::new(),
+            crates: Crates::new(rattle, threads),
+            is_utf8: false,
+            has_snippets: false,
+            marked: Vec::new(),
+        }
+    }
+
+    /// Runs until the client says `exit` or is gone. Edits that arrive together are checked once.
+    pub fn run(&mut self, inbox: &mut Inbox) {
+        loop {
+            let messages = inbox.take();
+            if messages.is_empty() {
+                return;
+            }
+            for message in &messages {
+                let method = message.get("method").as_str().unwrap_or("");
+                if method == "exit" {
+                    return;
+                }
+                let (id, asked) = (message.get("id"), message.get("params"));
+                if *id == Json::Null {
+                    self.note(method, asked);
+                } else if !method.is_empty() {
+                    self.answer(id, method, asked);
+                }
+            }
+            self.check();
+        }
+    }
+
+    fn answer(&mut self, id: &Json, method: &str, asked: &Json) {
+        let answer = match self.result(method, asked) {
+            Ok(result) => ("result", result),
+            Err((code, message)) => (
+                "error",
+                object(vec![("code", Json::Number(code)), ("message", Json::Text(message))]),
+            ),
+        };
+        send(&object(vec![("jsonrpc", Json::text("2.0")), ("id", id.clone()), answer]));
+    }
+
+    fn result(&mut self, method: &str, asked: &Json) -> Result<Json, (i64, String)> {
+        Ok(match method {
+            "initialize" => self.initialize(asked),
+            "shutdown" => Json::Null,
+            "textDocument/documentSymbol" => match self.text(asked) {
+                Some(text) => structure::outline(text, self.is_utf8),
+                None => Json::Null,
+            },
+            "textDocument/foldingRange" => match self.text(asked) {
+                Some(text) => structure::folds(text, self.is_utf8),
+                None => Json::Null,
+            },
+            "textDocument/formatting" => match self.text(asked) {
+                Some(text) => structure::layout(text, &Lines::new(text, self.is_utf8)),
+                None => Json::Null,
+            },
+            "textDocument/selectionRange" => self.selections(asked),
+            "textDocument/hover" => self.hover(asked).unwrap_or(Json::Null),
+            "textDocument/definition" => self.definition(asked).unwrap_or(Json::Null),
+            "textDocument/typeDefinition" => self.type_definition(asked).unwrap_or(Json::Null),
+            "textDocument/implementation" => self.implementation(asked).unwrap_or(Json::Null),
+            "textDocument/inlayHint" => self.about_range(asked, hints::of_file).unwrap_or(Json::Null),
+            "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
+                self.about_range(asked, tokens::of_file).unwrap_or(Json::Null)
+            }
+            "textDocument/codeAction" => self.about_range(asked, actions::of_file).unwrap_or(Json::Null),
+            "textDocument/codeLens" => self.about_range(asked, lens::of_file).unwrap_or(Json::Null),
+            "rattle/expandMacro" => self.expansion(asked).unwrap_or(Json::Null),
+            "rattle/crates" => self.crates_for_proofs(asked).unwrap_or(Json::Null),
+            "textDocument/completion" => self.completion(asked).unwrap_or(Json::Null),
+            "completionItem/resolve" => completion::details(&self.crates, asked),
+            "textDocument/signatureHelp" => self.signature(asked).unwrap_or(Json::Null),
+            "textDocument/references" => self.references(asked).unwrap_or(Json::Null),
+            "textDocument/documentHighlight" => self.highlights(asked).unwrap_or(Json::Null),
+            "textDocument/prepareRename" => {
+                self.prepare_rename(asked).map_err(|it| (REQUEST_FAILED, it))?
+            }
+            "textDocument/rename" => self.renamed(asked).map_err(|it| (REQUEST_FAILED, it))?,
+            "textDocument/prepareCallHierarchy" => self.call_item(asked).unwrap_or(Json::Null),
+            "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls" => {
+                self.check();
+                match hierarchy::id_in(asked.get("item")) {
+                    Some(id) if method.ends_with("incomingCalls") => {
+                        hierarchy::incoming(&self.crates, &self.files, id, self.is_utf8)
+                    }
+                    Some(id) => hierarchy::outgoing(&self.crates, id, self.is_utf8),
+                    None => Json::Null,
+                }
+            }
+            "workspace/symbol" => {
+                self.check();
+                hierarchy::symbols(&self.crates, asked.get("query").as_str().unwrap_or(""), self.is_utf8)
+            }
+            _ => return Err((METHOD_NOT_FOUND, format!("maraca has no {method}"))),
+        })
+    }
+
+    fn initialize(&mut self, asked: &Json) -> Json {
+        let offered = asked.get("capabilities").get("general").get("positionEncodings");
+        self.is_utf8 = offered.items().iter().any(|it| it.as_str() == Some("utf-8"));
+        let item = asked.get("capabilities").get("textDocument").get("completion").get("completionItem");
+        self.has_snippets = *item.get("snippetSupport") == Json::Bool(true);
+        let encoding = if self.is_utf8 { "utf-8" } else { "utf-16" };
+        // The whole text comes with each edit, and a save.
+        let sync = object(vec![
+            ("openClose", Json::Bool(true)),
+            ("change", Json::Number(1)),
+            ("save", Json::Bool(true)),
+        ]);
+        let capabilities = object(vec![
+            ("positionEncoding", Json::text(encoding)),
+            ("textDocumentSync", sync),
+            ("documentSymbolProvider", Json::Bool(true)),
+            ("foldingRangeProvider", Json::Bool(true)),
+            ("selectionRangeProvider", Json::Bool(true)),
+            ("hoverProvider", Json::Bool(true)),
+            ("definitionProvider", Json::Bool(true)),
+            ("typeDefinitionProvider", Json::Bool(true)),
+            ("implementationProvider", Json::Bool(true)),
+            ("referencesProvider", Json::Bool(true)),
+            ("documentHighlightProvider", Json::Bool(true)),
+            ("renameProvider", object(vec![("prepareProvider", Json::Bool(true))])),
+            ("callHierarchyProvider", Json::Bool(true)),
+            ("workspaceSymbolProvider", Json::Bool(true)),
+            (
+                "codeActionProvider",
+                object(vec![("codeActionKinds", Json::List(vec![Json::text("quickfix")]))]),
+            ),
+            ("codeLensProvider", object(Vec::new())),
+            ("inlayHintProvider", Json::Bool(true)),
+            (
+                "semanticTokensProvider",
+                object(vec![
+                    ("legend", tokens::legend()),
+                    ("full", Json::Bool(true)),
+                    ("range", Json::Bool(true)),
+                ]),
+            ),
+            ("documentFormattingProvider", Json::Bool(true)),
+            (
+                "completionProvider",
+                object(vec![
+                    ("triggerCharacters", Json::List(vec![Json::text("."), Json::text(":")])),
+                    ("resolveProvider", Json::Bool(true)),
+                ]),
+            ),
+            (
+                "signatureHelpProvider",
+                object(vec![("triggerCharacters", Json::List(vec![Json::text("("), Json::text(",")]))]),
+            ),
+        ]);
+        object(vec![
+            ("capabilities", capabilities),
+            ("serverInfo", object(vec![("name", Json::text("maraca"))])),
+        ])
+    }
+
+    fn note(&mut self, method: &str, asked: &Json) {
+        match method {
+            "textDocument/didOpen" => {
+                let document = asked.get("textDocument");
+                if let Some(path) = path_of(document)
+                    && let Some(text) = document.get("text").as_str()
+                {
+                    self.files.set(&path, String::from(text));
+                    self.crates.read_again(&path, &self.files);
+                    self.crates.show(&path, &self.files);
+                }
+            }
+            "textDocument/didChange" => {
+                if let Some(path) = path_of(asked.get("textDocument"))
+                    && let Some(change) = asked.get("contentChanges").items().last()
+                    && let Some(text) = change.get("text").as_str()
+                {
+                    self.files.set(&path, String::from(text));
+                    self.crates.read_again(&path, &self.files);
+                }
+            }
+            "textDocument/didClose" => {
+                if let Some(path) = path_of(asked.get("textDocument")) {
+                    self.files.close(&path);
+                    self.crates.read_again(&path, &self.files);
+                }
+            }
+            "workspace/didChangeWatchedFiles" => {
+                for change in asked.get("changes").items() {
+                    if let Some(path) = path_of(change)
+                        && self.files.text(&path).is_none()
+                    {
+                        self.crates.read_again(&path, &self.files);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check(&mut self) {
+        for position in self.crates.check() {
+            let it = &self.crates.all[position];
+            for (path, found) in diagnostics::of_crate(it, &self.files, self.is_utf8) {
+                let was_marked = self.marked.contains(&path);
+                if found.items().is_empty() {
+                    if !was_marked {
+                        continue;
+                    }
+                    self.marked.retain(|it| *it != path);
+                } else if !was_marked {
+                    self.marked.push(path.clone());
+                }
+                send(&object(vec![
+                    ("jsonrpc", Json::text("2.0")),
+                    ("method", Json::text("textDocument/publishDiagnostics")),
+                    (
+                        "params",
+                        object(vec![("uri", Json::Text(uri::of_path(&path))), ("diagnostics", found)]),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    fn text(&self, asked: &Json) -> Option<&str> {
+        self.files.text(&path_of(asked.get("textDocument"))?)
+    }
+
+    /// What the name at the request's position means, in the text as it is now.
+    fn meaning(&mut self, asked: &Json) -> Option<Found> {
+        // An edit may have come in the same batch.
+        self.check();
+        let path = path_of(asked.get("textDocument"))?;
+        let text = self.files.text(&path)?;
+        let offset = Lines::new(text, self.is_utf8).offset(asked.get("position"))?;
+        let (position, module) = self.crates.module_of(&path)?;
+        Reader::new(&self.crates.all[position], module, text).at(offset)
+    }
+
+    fn hover(&mut self, asked: &Json) -> Option<Json> {
+        let found = self.meaning(asked);
+        let text = self.text(asked)?;
+        let Some(Found { word, meaning }) = found else {
+            let lines = Lines::new(text, self.is_utf8);
+            let (word, shown) = match attributes::at(text, lines.offset(asked.get("position"))?) {
+                Some((word, docs)) => (word, String::from(docs)),
+                None => {
+                    let it = self.antt_name(asked)?;
+                    let docs = if it.docs.is_empty() { it.docs } else { format!("\n\n---\n\n{}", it.docs) };
+                    (it.word, format!("```antt\n{}\n```{docs}", it.shown))
+                }
+            };
+            let contents = object(vec![("kind", Json::text("markdown")), ("value", Json::Text(shown))]);
+            return Some(object(vec![("contents", contents), ("range", lines.span(word))]));
+        };
+        let shown = match &meaning {
+            Meaning::Variable { ty, is_mutable, .. } => {
+                let name = part(text, word)?;
+                let start = if *is_mutable { "let mut" } else { "let" };
+                format!("```rattle\n{start} {name}: {ty}\n```")
+            }
+            Meaning::Generic { header, .. } | Meaning::Primitive(header) => {
+                format!("```rattle\n{header}\n```")
+            }
+            _ => {
+                let it = source::of(&self.crates, &meaning)?;
+                let mut shown = format!("```rattle\n{}\n```\n\n```rattle\n{}\n```", it.within, it.header);
+                if !it.docs.is_empty() {
+                    shown.push_str(&format!("\n\n---\n\n{}", it.docs));
+                }
+                shown
+            }
+        };
+        let contents = object(vec![("kind", Json::text("markdown")), ("value", Json::Text(shown))]);
+        let range = Lines::new(text, self.is_utf8).span(word);
+        Some(object(vec![("contents", contents), ("range", range)]))
+    }
+
+    fn antt_name(&self, asked: &Json) -> Option<antt::Named> {
+        let path = path_of(asked.get("textDocument"))?;
+        let text = self.files.text(&path)?;
+        let offset = Lines::new(text, self.is_utf8).offset(asked.get("position"))?;
+        antt::at(&self.crates, self.crates.module_of(&path)?, text, offset)
+    }
+
+    fn definition(&mut self, asked: &Json) -> Option<Json> {
+        let found = self.meaning(asked);
+        let own = path_of(asked.get("textDocument"))?;
+        let Some(Found { meaning, .. }) = found else {
+            let it = self.antt_name(asked)?;
+            return Some(match &it.file {
+                Some((path, text)) => self.location(path, text, it.at?),
+                None => self.location(&own, self.text(asked)?, it.at?),
+            });
+        };
+        let (path, text, name) = match &meaning {
+            Meaning::Variable { at, .. } | Meaning::Generic { at, .. } => {
+                (own.as_str(), self.text(asked)?, *at)
+            }
+            _ => {
+                let it = source::of(&self.crates, &meaning)?;
+                (it.path, it.text, it.name)
+            }
+        };
+        Some(self.location(path, text, name))
+    }
+
+    fn location(&self, path: &str, text: &str, span: Span) -> Json {
+        let range = Lines::new(text, self.is_utf8).span(span);
+        object(vec![("uri", Json::Text(uri::of_path(path))), ("range", range)])
+    }
+
+    fn type_definition(&mut self, asked: &Json) -> Option<Json> {
+        self.check();
+        let path = path_of(asked.get("textDocument"))?;
+        let text = self.files.text(&path)?;
+        let offset = Lines::new(text, self.is_utf8).offset(asked.get("position"))?;
+        let (position, module) = self.crates.module_of(&path)?;
+        let mut all = Vec::new();
+        for id in Reader::new(&self.crates.all[position], module, text).types_at(offset) {
+            if let Some(it) = source::of(&self.crates, &Meaning::Item(id)) {
+                all.push(self.location(it.path, it.text, it.name));
+            }
+        }
+        Some(Json::List(all))
+    }
+
+    fn implementation(&mut self, asked: &Json) -> Option<Json> {
+        let Found { meaning, .. } = self.meaning(asked)?;
+        let mut all = Vec::new();
+        for it in source::implementations(&self.crates, &meaning) {
+            all.push(self.location(it.path, it.text, it.name));
+        }
+        Some(Json::List(all))
+    }
+
+    /// Answers about the request's range, or about the whole file if it has none.
+    fn about_range(
+        &mut self,
+        asked: &Json,
+        answer: fn(&Crates, usize, usize, &str, (usize, usize), &Lines<'_>) -> Json,
+    ) -> Option<Json> {
+        self.check();
+        let path = path_of(asked.get("textDocument"))?;
+        let text = self.files.text(&path)?;
+        let lines = Lines::new(text, self.is_utf8);
+        let range = asked.get("range");
+        let from = lines.offset(range.get("start")).unwrap_or(0);
+        let to = lines.offset(range.get("end")).unwrap_or(text.len());
+        let (position, module) = self.crates.module_of(&path)?;
+        Some(answer(&self.crates, position, module, text, (from, to), &lines))
+    }
+
+    /// What `prove.py` needs to check the crate that a `.rt` or an `.antt` file is in.
+    fn crates_for_proofs(&mut self, asked: &Json) -> Option<Json> {
+        let mut path = path_of(asked.get("textDocument"))?;
+        if path.ends_with(".antt") {
+            path = project::root_beside(&path)?;
+            self.crates.show(&path, &self.files);
+        }
+        self.check();
+        let (position, _) = self.crates.module_of(&path)?;
+        let it = &self.crates.all[position];
+        let has_errors = it.load_error.is_some() || !it.errors.is_empty() || !it.syntax_errors.is_empty();
+        Some(object(vec![("crates", self.crates.plan(position)), ("hasErrors", Json::Bool(has_errors))]))
+    }
+
+    /// Not part of the protocol. rust-analyzer has the same request under its own name.
+    fn expansion(&mut self, asked: &Json) -> Option<Json> {
+        self.check();
+        let path = path_of(asked.get("textDocument"))?;
+        let text = self.files.text(&path)?;
+        let offset = Lines::new(text, self.is_utf8).offset(asked.get("position"))?;
+        let (position, module) = self.crates.module_of(&path)?;
+        let session = &self.crates.all[position].session;
+        let (name, expansion) = expand::at(session, &session.modules()[module], offset as u32)?;
+        Some(object(vec![("name", Json::Text(name)), ("expansion", Json::Text(expansion))]))
+    }
+
+    fn references(&mut self, asked: &Json) -> Option<Json> {
+        let Found { meaning, .. } = self.meaning(asked)?;
+        let path = path_of(asked.get("textDocument"))?;
+        let has_declaration = *asked.get("context").get("includeDeclaration") == Json::Bool(true);
+        let mut all = Vec::new();
+        for it in references::all(&self.crates, &self.files, &path, &meaning, false) {
+            if (has_declaration || !it.is_declaration)
+                && let Some(text) = self.current(&it.path)
+            {
+                all.push(self.location(&it.path, text, it.word));
+            }
+        }
+        Some(Json::List(all))
+    }
+
+    fn highlights(&mut self, asked: &Json) -> Option<Json> {
+        let Found { meaning, .. } = self.meaning(asked)?;
+        let path = path_of(asked.get("textDocument"))?;
+        let lines = Lines::new(self.files.text(&path)?, self.is_utf8);
+        let mut all = Vec::new();
+        for it in references::all(&self.crates, &self.files, &path, &meaning, true) {
+            all.push(object(vec![("range", lines.span(it.word))]));
+        }
+        Some(Json::List(all))
+    }
+
+    /// A file as the editor or the disk has it.
+    fn current(&self, path: &str) -> Option<&str> {
+        if let Some(text) = self.files.text(path) {
+            return Some(text);
+        }
+        let (position, module) = self.crates.module_of(path)?;
+        Some(self.crates.all[position].session.modules()[module].source().as_str())
+    }
+
+    /// Says why it can't, if it can't.
+    fn renamed(&mut self, asked: &Json) -> Result<Json, String> {
+        let old = self.renamable(asked)?;
+        let new = asked.get("newName").as_str().unwrap_or("");
+        let words = cursor::tokens(new);
+        if !matches!(words.as_slice(), [it] if it.kind == TokenKind::Identifier && it.end == new.len()) {
+            return Err(format!("`{new}` can't be a name"));
+        }
+        let path = path_of(asked.get("textDocument")).unwrap_or(String::new());
+        let is_field = matches!(old.meaning, Meaning::Field { .. });
+        let mut edits: Vec<(String, Vec<Json>)> = Vec::new();
+        for it in references::all(&self.crates, &self.files, &path, &old.meaning, false) {
+            let Some(text) = self.current(&it.path) else {
+                continue;
+            };
+            let name = part(text, it.word).unwrap_or("");
+            let written = match (it.is_shorthand, is_field) {
+                (false, _) => String::from(new),
+                (true, true) => format!("{new}: {name}"),
+                (true, false) => format!("{name}: {new}"),
+            };
+            let range = Lines::new(text, self.is_utf8).span(it.word);
+            let edit = object(vec![("range", range), ("newText", Json::Text(written))]);
+            match edits.iter().position(|other| other.0 == it.path) {
+                Some(index) => edits[index].1.push(edit),
+                None => edits.push((it.path, vec![edit])),
+            }
+        }
+        let mut changes = Vec::new();
+        for (path, edits) in edits {
+            changes.push((uri::of_path(&path), Json::List(edits)));
+        }
+        Ok(object(vec![("changes", Json::Object(changes))]))
+    }
+
+    fn renamable(&mut self, asked: &Json) -> Result<Found, String> {
+        let nothing = || String::from("there is no name here that can change");
+        let found = self.meaning(asked).ok_or_else(nothing)?;
+        let own = path_of(asked.get("textDocument")).ok_or_else(nothing)?;
+        let text = self.files.text(&own).ok_or_else(nothing)?;
+        if matches!(part(text, found.word), Some("self" | "Self" | "crate" | "super")) {
+            return Err(nothing());
+        }
+        match &found.meaning {
+            Meaning::Primitive(_) => return Err(nothing()),
+            Meaning::Variable { .. } | Meaning::Generic { .. } => {}
+            _ => {
+                let it = source::of(&self.crates, &found.meaning).ok_or_else(nothing)?;
+                if it.name.len() == 0 {
+                    return Err(String::from("a module's file has to be renamed with it, so do that by hand"));
+                }
+                let library = self.crates.library();
+                if it.path.starts_with(&library) && !own.starts_with(&library) {
+                    return Err(String::from("the standard library declares this"));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn prepare_rename(&mut self, asked: &Json) -> Result<Json, String> {
+        let found = self.renamable(asked)?;
+        let text = self.text(asked).unwrap_or("");
+        Ok(object(vec![
+            ("range", Lines::new(text, self.is_utf8).span(found.word)),
+            ("placeholder", Json::text(part(text, found.word).unwrap_or(""))),
+        ]))
+    }
+
+    fn call_item(&mut self, asked: &Json) -> Option<Json> {
+        let Found { meaning, .. } = self.meaning(asked)?;
+        Some(Json::List(vec![hierarchy::item(&self.crates, &meaning, self.is_utf8)?]))
+    }
+
+    fn completion(&mut self, asked: &Json) -> Option<Json> {
+        self.check();
+        let path = path_of(asked.get("textDocument"))?;
+        let real = String::from(self.files.text(&path)?);
+        let lines = Lines::new(&real, self.is_utf8);
+        let cursor = cursor::at(&real, lines.offset(asked.get("position"))?)?;
+        // One colon of the two that ask.
+        if real[..cursor.start].ends_with(':') && !real[..cursor.start].ends_with("::")
+            && asked.get("context").get("triggerCharacter").as_str() == Some(":")
+        {
+            return None;
+        }
+        let place = self.crates.module_of(&path)?;
+        let text = completion::trial(&real, &cursor);
+        self.files.set(&path, text.clone());
+        self.crates.try_out(&path, &self.files);
+        let found =
+            completion::of_place(&self.crates, place, &text, &real, &cursor, &lines, self.has_snippets);
+        self.files.set(&path, real.clone());
+        self.crates.read_again(&path, &self.files);
+        Some(found)
+    }
+
+    fn signature(&mut self, asked: &Json) -> Option<Json> {
+        self.check();
+        let path = path_of(asked.get("textDocument"))?;
+        let real = String::from(self.files.text(&path)?);
+        let offset = Lines::new(&real, self.is_utf8).offset(asked.get("position"))?;
+        let call = cursor::call(&real, offset)?;
+        let place = self.crates.module_of(&path)?;
+        let Some(cursor) = cursor::at(&real, offset) else {
+            // In a string or a number, the call is most likely whole.
+            return signature::of_call(&self.crates, place, &real, &call);
+        };
+        let text = completion::trial(&real, &cursor);
+        self.files.set(&path, text.clone());
+        self.crates.try_out(&path, &self.files);
+        let found = signature::of_call(&self.crates, place, &text, &call);
+        self.files.set(&path, real);
+        self.crates.read_again(&path, &self.files);
+        found
+    }
+
+    fn selections(&self, asked: &Json) -> Json {
+        let Some(text) = self.text(asked) else {
+            return Json::Null;
+        };
+        let lines = Lines::new(text, self.is_utf8);
+        let mut all = Vec::new();
+        for position in asked.get("positions").items() {
+            let offset = lines.offset(position).unwrap_or(0);
+            all.push(structure::selection(text, offset, &lines));
+        }
+        Json::List(all)
+    }
+}
+
+fn path_of(document: &Json) -> Option<String> {
+    uri::to_path(document.get("uri").as_str()?)
+}

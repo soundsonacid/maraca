@@ -1,0 +1,64 @@
+{
+  "name": "Rattle",
+  "scopeName": "source.rattle",
+  "comment": "Rust's grammar, which the editor has, with AnTT's inside clauses and ghost code. The injection reaches into the regions that Rust's grammar opens, such as a function's header.",
+  "injections": {
+    "L:source.rattle -comment -string -meta.embedded.antt": {
+      "patterns": [
+        { "include": "#clause" },
+        { "include": "#ghost" },
+        { "include": "#prove" },
+        { "include": "#words" }
+      ]
+    }
+  },
+  "patterns": [{ "include": "source.rust" }],
+  "repository": {
+    "clause": {
+      "begin": "\\b(requires|ensures|always|spec|panics_only_if|total_if|uses)\\b(\\*)?\\s*([\\w-]+\\s*)?(\\{)",
+      "beginCaptures": {
+        "1": { "name": "keyword.other.contract.rattle" },
+        "2": { "name": "keyword.operator.rattle" },
+        "3": { "name": "entity.name.label.rattle" },
+        "4": { "name": "punctuation.brackets.curly.rattle" }
+      },
+      "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.brackets.curly.rattle" } },
+      "contentName": "meta.embedded.antt",
+      "patterns": [{ "include": "#antt" }]
+    },
+    "ghost": {
+      "begin": "\\bghost\\b(?=\\s*(\\{|\\w))",
+      "beginCaptures": { "0": { "name": "keyword.other.contract.rattle" } },
+      "end": "(?<=\\})(?=\\s*[;,)}])|(?=;)",
+      "patterns": [
+        { "include": "#antt-braces" },
+        { "name": "variable.other.ghost.rattle", "match": "[\\w-]+" }
+      ]
+    },
+    "prove": {
+      "begin": "\\b(prove!)\\s*(\\{)",
+      "beginCaptures": {
+        "1": { "name": "entity.name.function.macro.rattle" },
+        "2": { "name": "punctuation.brackets.curly.rattle" }
+      },
+      "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.brackets.curly.rattle" } },
+      "contentName": "meta.embedded.antt",
+      "patterns": [{ "include": "#antt" }]
+    },
+    "words": {
+      "name": "keyword.control.rattle",
+      "match": "\\b(do(?=\\s*\\{)|finally(?=\\s*\\{)|pin(?=\\s+\\w))\\b"
+    },
+    "antt": {
+      "patterns": [{ "include": "#antt-braces" }, { "include": "source.antt" }]
+    },
+    "antt-braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "contentName": "meta.embedded.antt",
+      "patterns": [{ "include": "#antt" }]
+    }
+  }
+}

@@ -1,0 +1,594 @@
+//! What the name at a position in a file means.
+
+use crate::bodies::{self, Body, Place, holds};
+use crate::crates::Crate;
+use crate::cursor;
+use crate::structure;
+use base::{ItemId, Span};
+use driver::{Module, Session};
+use std::collections::HashMap;
+use syntax::{Form, Import, ImportKind, Item, List};
+use typeck::{Callee, ExprKind, PatternKind};
+use types::{Head, ItemKind, Ty};
+
+#[derive(Clone, PartialEq)]
+pub enum Meaning {
+    /// Its declaration, which is in the same file.
+    Variable { at: Span, ty: String, is_mutable: bool },
+    /// A type or const parameter, or a lifetime. It is in the same file too.
+    Generic { at: Span, header: String },
+    /// `u32` and so on, which nothing declares.
+    Primitive(String),
+    /// Or a module.
+    Item(ItemId),
+    /// Of a struct, or of a variant if it has a position.
+    Field { owner: ItemId, variant: Option<u32>, name: String },
+    Variant { owner: ItemId, position: u32 },
+}
+
+pub struct Found {
+    pub word: Span,
+    pub meaning: Meaning,
+}
+
+pub const PRIMITIVES: [&str; 17] = [
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128",
+    "isize", "f32", "f64",
+];
+
+/// Answers questions about one file. It types each body at most once.
+pub struct Reader<'a> {
+    pub session: &'a Session,
+    pub module: &'a Module,
+    /// The file as it is now.
+    pub text: &'a str,
+    pub places: Vec<Place>,
+    bodies: HashMap<ItemId, Option<Body<'a>>>,
+}
+
+impl<'a> Reader<'a> {
+    /// `module` is a position in the session's modules.
+    pub fn new(it: &'a Crate, module: usize, text: &'a str) -> Reader<'a> {
+        let (session, module) = (&*it.session, &it.session.modules()[module]);
+        let places = bodies::places(session, module);
+        Reader { session, module, text, places, bodies: HashMap::new() }
+    }
+
+    /// Whether the text at a span is what the session has. It has the last text that parsed.
+    pub fn is_current(&self, span: Span) -> bool {
+        part(self.text, span).is_some() && part(self.text, span) == part(self.module.source().as_str(), span)
+    }
+
+    /// `index` is one of `places`.
+    pub fn body(&mut self, index: usize) -> Option<&Body<'a>> {
+        let (session, place) = (self.session, &self.places[index]);
+        self.bodies.entry(place.id).or_insert_with(|| Body::of(session, place)).as_ref()
+    }
+
+    /// The positions in `places` of the innermost item around a word, and of those that it is in.
+    pub fn around(&self, word: Span) -> Vec<usize> {
+        let mut around = Vec::new();
+        for (index, it) in self.places.iter().enumerate() {
+            if holds(it.span, word) && !it.is_made {
+                around.push(index);
+            }
+        }
+        around.sort_by_key(|it| self.places[*it].span.len());
+        around
+    }
+
+    /// The item of this name that a function around the word has inside its body.
+    pub fn nested(&self, word: Span, name: &str) -> Option<ItemId> {
+        for index in self.around(word) {
+            let outer = &self.places[index];
+            for it in &self.places {
+                if !it.is_made
+                    && it.through.len() == outer.through.len() + 1
+                    && holds(outer.span, it.span)
+                    && structure::name_of(it.item.item()).is_some_and(|it| it.as_str() == name)
+                {
+                    return Some(it.id);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn at(&mut self, offset: usize) -> Option<Found> {
+        let (word, is_capture) = match structure::word_at(self.text, offset) {
+            Some(word) => (word, false),
+            None => (structure::capture_at(self.text, offset)?, true),
+        };
+        Some(Found { word, meaning: self.meaning_of(word, is_capture)? })
+    }
+
+    /// The field that a word names in a struct literal or pattern, where it may be a variable's name too.
+    pub fn field_of(&mut self, word: Span) -> Option<Meaning> {
+        let name = part(self.text, word)?;
+        if !self.is_current(word) {
+            return None;
+        }
+        let index = *self.around(word).first()?;
+        in_body(self.body(index)?, word, name)
+    }
+
+    /// `is_capture` says that the word is in a string's braces.
+    pub fn meaning_of(&mut self, word: Span, is_capture: bool) -> Option<Meaning> {
+        if !self.is_current(word) {
+            return None;
+        }
+        if let Some(meaning) = self.written_meaning(word, is_capture) {
+            return Some(meaning);
+        }
+        if let Some(meaning) = self.imported_inside(word) {
+            return Some(meaning);
+        }
+        if let Some(meaning) = self.alternative(word) {
+            return Some(meaning);
+        }
+        self.made_meaning(word)
+    }
+
+    /// Of a variable that each side of a `|` in a pattern declares. The checker has it once.
+    fn alternative(&mut self, word: Span) -> Option<Meaning> {
+        let text = self.text;
+        let nodes = cursor::nodes(text, word.start() as usize);
+        let (pattern, _) = nodes.innermost(&[Form::OrPattern])?;
+        let index = *self.around(word).first()?;
+        let body = self.body(index)?;
+        let index = body.types.tree.declarations().iter().position(|it| {
+            let at = body.placed(it.name());
+            holds(pattern.span, at) && part(text, at) == part(text, word)
+        })?;
+        described(body, index)
+    }
+
+    /// Of a name in a `use` that is inside a function.
+    fn imported_inside(&self, word: Span) -> Option<Meaning> {
+        let place = &self.places[*self.around(word).first()?];
+        let nodes = cursor::nodes(self.text, word.start() as usize);
+        let within = nodes.all.iter().rev().find(|it| it.form == Form::Item)?;
+        let text = part(self.text, within.span)?;
+        let file = syntax::parse_file(text);
+        let own = Span::new(word.start() - within.span.start(), word.len());
+        named(self.session, place.id, &imported(file.items(), own)?)
+    }
+
+    /// Of a name in the arguments of a macro that makes items.
+    fn made_meaning(&mut self, word: Span) -> Option<Meaning> {
+        let (session, name) = (self.session, part(self.text, word)?);
+        for index in 0..self.places.len() {
+            let place = &self.places[index];
+            if !place.is_made || !holds(place.span, word) {
+                continue;
+            }
+            let is_here = |span: Span| bodies::out_of(session, &place.through, span) == word;
+            if let Some(meaning) = member_at(place.item.item(), place.id, &is_here) {
+                return Some(meaning);
+            }
+            if let Some(body) = self.body(index)
+                && let Some(meaning) = variable(body, word).or_else(|| in_body(body, word, name))
+            {
+                return Some(meaning);
+            }
+        }
+        None
+    }
+
+    fn written_meaning(&mut self, word: Span, is_capture: bool) -> Option<Meaning> {
+        let (session, text) = (self.session, self.text);
+        let name = part(text, word)?;
+
+        let mut home = self.module.id();
+        let items = self.module.file().file().items();
+        if let Some(meaning) = declared(items, &mut home, word) {
+            return Some(meaning);
+        }
+        if let Some(path) = imported(items, word) {
+            return named(session, home, &path);
+        }
+
+        let around = self.around(word);
+        if let Some(&index) = around.first() {
+            let place = &self.places[index];
+            let is_here = |span: Span| bodies::out_of(session, &place.through, span) == word;
+            if let Some(meaning) = member_at(place.item.item(), place.id, &is_here) {
+                return Some(meaning);
+            }
+            home = place.id;
+        }
+        if is_capture {
+            return captured(self.body(*around.first()?)?, text, word);
+        }
+        if name == "Self" {
+            return Some(Meaning::Item(self.self_type(&around)?));
+        }
+
+        let path = path_to(text, word);
+        if path.len() == 1 {
+            for &index in &around {
+                if let Some(meaning) = self.generic(index, name) {
+                    return Some(meaning);
+                }
+            }
+        }
+        if let Some(&index) = around.first()
+            && let Some(body) = self.body(index)
+        {
+            if let Some(meaning) = variable(body, word) {
+                return Some(meaning);
+            }
+            if path.len() == 1
+                && let Some(meaning) = in_body(body, word, name)
+            {
+                return Some(meaning);
+            }
+        }
+        if path.len() == 1
+            && let Some(id) = self.nested(word, name)
+        {
+            return Some(Meaning::Item(id));
+        }
+        if let Some(meaning) = named(session, home, &path) {
+            return Some(meaning);
+        }
+        if path.len() == 1 && PRIMITIVES.contains(&name) {
+            return Some(Meaning::Primitive(String::from(name)));
+        }
+        // `Self::new` and `Vec::new` go through a type, which only the checker follows.
+        in_body(self.body(*around.first()?)?, word, name)
+    }
+
+    /// What `Self` stands for: a struct or an enum, or in a trait that trait. It takes what
+    /// [`Self::around`] gives.
+    pub fn self_type(&self, around: &[usize]) -> Option<ItemId> {
+        for &index in around {
+            let id = self.places[index].id;
+            let item = self.session.items().find(id)?;
+            match item.kind() {
+                ItemKind::Impl(it) => {
+                    return match item.own_table().head_at(it.self_ty()) {
+                        Head::Named(id) => Some(id),
+                        _ => None,
+                    };
+                }
+                ItemKind::Trait(_) | ItemKind::Type(_) => return Some(id),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn generic(&self, index: usize, name: &str) -> Option<Meaning> {
+        let place = &self.places[index];
+        let generics = structure::generics(place.item.item())?;
+        for index in 0..generics.len() {
+            let it = generics.element(index).name();
+            if it.as_str() == name {
+                let at = bodies::out_of(self.session, &place.through, it.span());
+                let start = at.start() as usize;
+                let end = structure::end_of_generic(self.text, start);
+                return Some(Meaning::Generic { at, header: String::from(self.text.get(start..end)?.trim()) });
+            }
+        }
+        None
+    }
+
+    /// The structs, enums and traits in the type of what is at an offset.
+    pub fn types_at(&mut self, offset: usize) -> Vec<ItemId> {
+        let mut ids = Vec::new();
+        let Some(Found { word, meaning }) = self.at(offset) else {
+            return ids;
+        };
+        if let Meaning::Item(id) | Meaning::Variant { owner: id, .. } = meaning
+            && let Some(item) = self.session.items().find(id)
+            && matches!(item.kind(), ItemKind::Type(_) | ItemKind::Trait(_))
+        {
+            return vec![id];
+        }
+        let Some(&index) = self.around(word).first() else {
+            return ids;
+        };
+        let Some(body) = self.body(index) else {
+            return ids;
+        };
+        let mut best: Option<(u32, Ty)> = None;
+        for it in body.types.tree.declarations() {
+            if body.placed(it.name()) == word {
+                best = Some((0, it.ty()));
+            }
+        }
+        for (_, ty, span) in body.types.tree.nodes() {
+            let span = body.placed(*span);
+            if holds(span, word) && best.is_none_or(|it| span.len() < it.0) {
+                best = Some((span.len(), *ty));
+            }
+        }
+        let mut pending: Vec<Ty> = best.map(|it| it.1).into_iter().collect();
+        while let Some(ty) = pending.pop() {
+            let inference = &body.types.inference.inner;
+            match inference.head(ty) {
+                Head::Named(id) | Head::Bound { trait_id: id, .. } => {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                // It would only lead to the traits of a closure.
+                Head::Closure(_) | Head::AsyncBlock(_) => continue,
+                _ => {}
+            }
+            for child in inference.children(ty).iter().rev() {
+                pending.push(*child);
+            }
+        }
+        ids
+    }
+}
+
+pub fn part(text: &str, span: Span) -> Option<&str> {
+    text.get(span.start() as usize..(span.start() + span.len()) as usize)
+}
+
+/// The modules that are written inside a file.
+pub fn inner_modules(items: List<'_, Item<'_>>, module: ItemId, out: &mut Vec<(Span, ItemId)>) {
+    for index in 0..items.len() {
+        let item = items.element(index);
+        if let syntax::ItemKind::Module { name, items: Some(inner) } = item.kind() {
+            let id = module.child(name.as_str());
+            out.push((item.span(), id));
+            inner_modules(inner, id, out);
+        }
+    }
+}
+
+/// What a path of plain names means in an item or a module.
+pub fn named(session: &Session, place: ItemId, path: &[&str]) -> Option<Meaning> {
+    let (id, position) = *session.definitions().meanings(place, path).first()?;
+    Some(match position {
+        Some(position) => Meaning::Variant { owner: id, position },
+        None => Meaning::Item(id),
+    })
+}
+
+/// The names before this one in a path such as `a::b::c`, and this one.
+pub fn path_to(text: &str, word: Span) -> Vec<&str> {
+    let start = word.start() as usize;
+    let mut path = vec![part(text, word).unwrap_or("")];
+    let mut before = &text[..start];
+    while let Some(outer) = before.strip_suffix("::") {
+        let rest = outer.trim_end_matches(|it: char| it.is_alphanumeric() || it == '_');
+        if rest.len() == outer.len() {
+            break;
+        }
+        path.push(&outer[rest.len()..]);
+        before = rest;
+    }
+    path.reverse();
+    path
+}
+
+/// The same for a name in a `use`, whose outer names may be before a brace.
+pub fn imported<'a>(items: List<'a, Item<'a>>, word: Span) -> Option<Vec<&'a str>> {
+    for index in 0..items.len() {
+        let item = items.element(index);
+        if !holds(item.span(), word) {
+            continue;
+        }
+        return match item.kind() {
+            syntax::ItemKind::Use(import) => {
+                let mut path = Vec::new();
+                if within(import, word, &mut path) { Some(path) } else { None }
+            }
+            syntax::ItemKind::Module { items: Some(inner), .. } => imported(inner, word),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn within<'a>(import: Import<'a>, word: Span, path: &mut Vec<&'a str>) -> bool {
+    match import.kind() {
+        ImportKind::Name { name, alias } => {
+            // In `use a::{self}`, it is `a` that comes in.
+            if name.as_str() != "self" || path.is_empty() {
+                path.push(name.as_str());
+            }
+            name.span() == word || alias.is_some_and(|it| it.span() == word)
+        }
+        ImportKind::Glob => false,
+        ImportKind::Within { name, rest } => {
+            path.push(name.as_str());
+            name.span() == word || within(rest, word, path)
+        }
+        ImportKind::Group(all) => {
+            for index in 0..all.len() {
+                if holds(all.element(index).span(), word) {
+                    return within(all.element(index), word, path);
+                }
+            }
+            false
+        }
+    }
+}
+
+/// If the word is where an item, a field or a variant gets its name. `home` starts as the module of these
+/// items, and becomes the innermost one that has the word.
+fn declared(items: List<'_, Item<'_>>, home: &mut ItemId, word: Span) -> Option<Meaning> {
+    for index in 0..items.len() {
+        let item = items.element(index);
+        if !holds(item.span(), word) {
+            continue;
+        }
+        let name = structure::name_of(item)?;
+        let own = match item.kind() {
+            syntax::ItemKind::MacroRules { .. } => home.child(&format!("{}!", name.as_str())),
+            _ => home.child(name.as_str()),
+        };
+        if let syntax::ItemKind::Module { items: Some(inner), .. } = item.kind()
+            && name.span() != word
+        {
+            *home = own;
+            return declared(inner, home, word);
+        }
+        return member_at(item, own, &|span: Span| span == word);
+    }
+    None
+}
+
+/// The item itself, a field or a variant, if its name is the one that is sought.
+fn member_at(item: Item<'_>, own: ItemId, is_here: &dyn Fn(Span) -> bool) -> Option<Meaning> {
+    if structure::name_of(item).is_some_and(|it| is_here(it.span())) {
+        return Some(Meaning::Item(own));
+    }
+    match item.kind() {
+        syntax::ItemKind::Struct(it) => {
+            let name = field_at(it.fields(), is_here)?;
+            Some(Meaning::Field { owner: own, variant: None, name })
+        }
+        syntax::ItemKind::Enum(it) => {
+            for position in 0..it.variants().len() {
+                let variant = it.variants().element(position);
+                let position = position as u32;
+                if is_here(variant.name().span()) {
+                    return Some(Meaning::Variant { owner: own, position });
+                }
+                if let Some(name) = field_at(variant.fields(), is_here) {
+                    return Some(Meaning::Field { owner: own, variant: Some(position), name });
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn field_at(fields: syntax::Fields<'_>, is_here: &dyn Fn(Span) -> bool) -> Option<String> {
+    let syntax::Fields::Named(list) = fields else {
+        return None;
+    };
+    for index in 0..list.len() {
+        if let syntax::FieldKind::Real { name: Some(name), .. } = list.element(index).kind()
+            && is_here(name.span())
+        {
+            return Some(String::from(name.as_str()));
+        }
+    }
+    None
+}
+
+fn variable(body: &Body<'_>, word: Span) -> Option<Meaning> {
+    let tree = &body.types.tree;
+    let is_here = |span: Span| span.len() > 0 && body.placed(span) == word;
+    // A `for` over numbers has a counter of the checker's own, and then the variable.
+    let mut found = tree.declarations().iter().rposition(|it| is_here(it.name()));
+    if found.is_none() {
+        for (kind, _, span) in tree.nodes() {
+            if let ExprKind::Variable(variable) = kind
+                && is_here(*span)
+            {
+                found = Some(variable.index());
+                break;
+            }
+        }
+    }
+    described(body, found?)
+}
+
+/// `index` is one of the tree's declarations.
+fn described(body: &Body<'_>, index: usize) -> Option<Meaning> {
+    let it = body.types.tree.declarations().get(index)?;
+    Some(Meaning::Variable {
+        at: body.placed(it.name()),
+        ty: body.name_of(it.ty())?,
+        is_mutable: it.is_mutable(),
+    })
+}
+
+/// The variable that `"{x}"` shows. A string has no expression of its own for each name, so it is the one
+/// of that name that something at the string uses, or else the last one before it.
+fn captured(body: &Body<'_>, text: &str, word: Span) -> Option<Meaning> {
+    let all = body.types.tree.declarations();
+    let has_name = |index: usize| part(text, body.placed(all[index].name())) == part(text, word);
+    for (kind, _, span) in body.types.tree.nodes() {
+        if let ExprKind::Variable(variable) = kind
+            && has_name(variable.index())
+            && holds(body.placed(*span), word)
+        {
+            return described(body, variable.index());
+        }
+    }
+    let is_before = |index: usize| body.placed(all[index].name()).start() < word.start();
+    let index = (0..all.len()).rev().find(|it| has_name(*it) && is_before(*it))?;
+    described(body, index)
+}
+
+/// The smallest expression or pattern around the word that uses something of its name.
+fn in_body(body: &Body<'_>, word: Span, name: &str) -> Option<Meaning> {
+    let (items, tree) = (body.session.items(), &body.types.tree);
+    let mut best: Option<(u32, Meaning)> = None;
+    let mut offer = |span: Span, meaning: Option<Meaning>| {
+        if let Some(meaning) = meaning
+            && best.as_ref().is_none_or(|it| span.len() < it.0)
+        {
+            best = Some((span.len(), meaning));
+        }
+    };
+
+    for (kind, ty, span) in tree.nodes() {
+        let span = body.placed(*span);
+        if !holds(span, word) {
+            continue;
+        }
+        let meaning = match *kind {
+            ExprKind::Const(id, _)
+            | ExprKind::Static(id)
+            | ExprKind::ThreadLocal(id)
+            | ExprKind::Function(id, _)
+            | ExprKind::Call(Callee::Item(id, _) | Callee::Dyn(id, _), _) => match items.find(id) {
+                Some(item) if item.name() == name => Some(Meaning::Item(id)),
+                _ => None,
+            },
+            ExprKind::Field(base, _) if span.start() + span.len() == word.start() + word.len() => {
+                match tree.nodes().get(base.index()) {
+                    Some((_, ty, _)) => member(body, *ty, None, name),
+                    None => None,
+                }
+            }
+            ExprKind::Construct(variant, _) => member(body, *ty, Some(variant), name),
+            ExprKind::Update(..) => member(body, *ty, None, name),
+            _ => None,
+        };
+        offer(span, meaning);
+    }
+    for (kind, ty, span) in tree.patterns() {
+        let span = body.placed(*span);
+        if holds(span, word)
+            && let PatternKind::Construct(variant, _) = *kind
+        {
+            offer(span, member(body, *ty, Some(variant), name));
+        }
+    }
+    Some(best?.1)
+}
+
+/// A field or a variant of this name in a struct or an enum.
+fn member(body: &Body<'_>, ty: Ty, variant: Option<u32>, name: &str) -> Option<Meaning> {
+    let Head::Named(owner) = body.types.inference.inner.head(ty) else {
+        return None;
+    };
+    let ItemKind::Type(definition) = body.session.items().find(owner)?.kind() else {
+        return None;
+    };
+    let position = variant.unwrap_or(0);
+    let written = definition.variants().get(position as usize)?;
+    let variant = if definition.is_enum() { Some(position) } else { None };
+    if written.fields().iter().any(|it| it.name() == name) {
+        return Some(Meaning::Field { owner, variant, name: String::from(name) });
+    }
+    if written.name() == name
+        && let Some(position) = variant
+    {
+        return Some(Meaning::Variant { owner, position });
+    }
+    None
+}

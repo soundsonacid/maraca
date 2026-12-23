@@ -1,0 +1,57 @@
+//! `maraca RATTLE` serves an editor over the standard streams. RATTLE is the folder that has `library/`.
+//! `SPEC.md` has the design.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod actions;
+mod antt;
+mod attributes;
+mod bodies;
+mod completion;
+mod crates;
+mod cursor;
+mod diagnostics;
+mod expand;
+mod hierarchy;
+mod hints;
+mod imports;
+mod json;
+mod lens;
+mod lines;
+mod meaning;
+mod overlay;
+mod project;
+mod references;
+mod server;
+mod signature;
+mod source;
+mod structure;
+mod tokens;
+mod transport;
+mod uri;
+
+use std::process::ExitCode;
+
+const MOST_THREADS: usize = 16;
+
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if words.len() != 1 {
+        eprintln!("usage: maraca RATTLE");
+        return ExitCode::FAILURE;
+    }
+    let threads = match std::thread::available_parallelism() {
+        Ok(count) => count.get().min(MOST_THREADS),
+        Err(_) => 1,
+    };
+    let mut inbox = match transport::Inbox::open() {
+        Ok(inbox) => inbox,
+        Err(error) => {
+            eprintln!("error: can't start reading: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    server::Server::new(words[0].trim_end_matches('/'), threads).run(&mut inbox);
+    ExitCode::SUCCESS
+}

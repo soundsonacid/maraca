@@ -1,0 +1,377 @@
+//! Quick fixes: an import, the arms that a `match` lacks, and the fields that a struct's literal lacks.
+
+use crate::bodies::Body;
+use crate::completion::{missing_fields, types_before};
+use crate::crates::Crates;
+use crate::cursor::{self, Node, Nodes, Token, tokens};
+use crate::imports;
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use crate::meaning::{self, Meaning, Reader, part};
+use crate::structure;
+use crate::uri;
+use base::{ItemId, Span};
+use driver::Session;
+use syntax::{Form, TokenKind};
+use types::{Head, ItemKind, Ty};
+
+const MOST_IMPORTS: usize = 8;
+
+/// For each action, its title and the edits to the file: where, and the new text.
+type Actions = Vec<(String, Vec<(usize, usize, String)>)>;
+
+pub fn of_file(
+    crates: &Crates,
+    position: usize,
+    module: usize,
+    text: &str,
+    (from, to): (usize, usize),
+    lines: &Lines<'_>,
+) -> Json {
+    let it = &crates.all[position];
+    let mut reader = Reader::new(it, module, text);
+    let id = reader.module.id();
+    // An error may start before the cursor, which is often at the end of a word.
+    let mut places = vec![from];
+    for error in &it.errors {
+        let (start, end) = (error.span().start() as usize, (error.span().start() + error.span().len()) as usize);
+        if error.module() == id && start <= to && from <= end && !places.contains(&start) {
+            places.push(start);
+        }
+    }
+
+    let mut all: Actions = Vec::new();
+    for &offset in &places {
+        add_imports(&mut reader, offset, &mut all);
+        let nodes = cursor::nodes(text, offset);
+        add_arms(&mut reader, &nodes, offset, &mut all);
+        add_fields(&mut reader, &nodes, offset, &mut all);
+    }
+
+    let address = uri::of_path(reader.module.path());
+    let (mut shown, mut titles) = (Vec::new(), Vec::new());
+    for (title, edits) in all {
+        if titles.contains(&title) {
+            continue;
+        }
+        let mut changes = Vec::new();
+        for (start, end, new) in edits {
+            changes.push(object(vec![("range", lines.range(start, end)), ("newText", Json::Text(new))]));
+        }
+        let changes = Json::Object(vec![(address.clone(), Json::List(changes))]);
+        shown.push(object(vec![
+            ("title", Json::text(title.as_str())),
+            ("kind", Json::text("quickfix")),
+            ("edit", object(vec![("changes", changes)])),
+        ]));
+        titles.push(title);
+    }
+    Json::List(shown)
+}
+
+/// Where names in the body around an offset are looked up.
+fn home(reader: &Reader<'_>, around: &[usize]) -> ItemId {
+    around.first().map_or(reader.module.id(), |it| reader.places[*it].id)
+}
+
+fn add_imports(reader: &mut Reader<'_>, offset: usize, all: &mut Actions) {
+    let (session, text) = (reader.session, reader.text);
+    let Some(word) = structure::word_at(text, offset) else {
+        return;
+    };
+    let (start, name) = (word.start() as usize, part(text, word).unwrap_or(""));
+    let before = text[..start].trim_end();
+    if before.ends_with("::") || reader.meaning_of(word, false).is_some() {
+        return;
+    }
+    let is_method = before.ends_with('.') && !before.ends_with("..");
+    let is_macro = text[start + name.len()..].starts_with('!');
+    let mut paths = Vec::new();
+    if is_method {
+        let around = reader.around(word);
+        let in_scope = session.definitions().traits_in_scope(home(reader, &around));
+        for id in session.definitions().traits() {
+            if !in_scope.contains(&id)
+                && let Some(item) = session.items().find(id)
+                && let ItemKind::Trait(it) = item.kind()
+                && it.methods().iter().chain(it.final_methods()).any(|it| is_named(session, *it, name))
+            {
+                paths.extend(session.definitions().paths_to(item.name()));
+            }
+        }
+    } else {
+        for it in session.definitions().importable(name) {
+            let path = it.name.trim_end_matches('!');
+            if it.is_macro == is_macro && path.rsplit("::").next() == Some(name) {
+                paths.push(String::from(path));
+            }
+        }
+    }
+    paths.truncate(MOST_IMPORTS);
+    for path in &paths {
+        let (at, new) = imports::addition(text, offset, path);
+        all.push((format!("Import `{path}`"), vec![(at, at, new)]));
+    }
+    if !is_method {
+        for path in &paths {
+            all.push((format!("Qualify as `{path}`"), vec![(start, start + name.len(), path.clone())]));
+        }
+    }
+}
+
+fn is_named(session: &Session, id: ItemId, name: &str) -> bool {
+    session.items().find(id).is_some_and(|it| it.name() == name)
+}
+
+/// The arms go last. One that is only for some values of a variant counts as that variant's.
+fn add_arms(reader: &mut Reader<'_>, nodes: &Nodes, offset: usize, all: &mut Actions) {
+    let text = reader.text;
+    let Some(node) = nodes.all.iter().rev().find(|it| it.form == Form::Match) else {
+        return;
+    };
+    let subject = node.children[0].1;
+    let arms = arms_of(text, node);
+    // Inside an arm, another `match` or nothing is meant.
+    if arms.iter().any(|it| (it.body.start() as usize) <= offset && offset <= ends_at(it.body)) {
+        return;
+    }
+    let Some((covered, prefix)) = covered(text, &arms) else {
+        return;
+    };
+    let around = reader.around(subject);
+    let (session, home) = (reader.session, home(reader, &around));
+    let Some(owner) = around.first().and_then(|it| enum_of(reader.body(*it)?, ends_at(subject) as u32)) else {
+        return;
+    };
+    let Some(item) = session.items().find(owner) else {
+        return;
+    };
+    let ItemKind::Type(definition) = item.kind() else {
+        return;
+    };
+
+    let (mut patterns, mut path) = (Vec::new(), None);
+    for (position, variant) in definition.variants().iter().enumerate() {
+        let name = variant.name();
+        if covered.contains(&name) {
+            continue;
+        }
+        let known = Meaning::Variant { owner, position: position as u32 };
+        let prefix = match (&prefix, &path) {
+            (Some(it), _) => String::from(*it),
+            (None, _) if meaning::named(session, home, &[name]).is_some_and(|it| it == known) => String::new(),
+            (None, Some(it)) => String::clone(it),
+            (None, None) => {
+                let found = path_of(session, home, owner, item.name());
+                path = Some(found.clone());
+                found
+            }
+        };
+        let names: Vec<&str> = variant.fields().iter().map(|it| it.name()).collect();
+        let parts = match variant.form() {
+            types::Form::Unit => String::new(),
+            types::Form::Tuple => format!("({})", vec!["_"; names.len()].join(", ")),
+            types::Form::Braces if names.is_empty() => String::from(" {}"),
+            types::Form::Braces => format!(" {{ {} }}", names.join(", ")),
+        };
+        patterns.push(format!("{prefix}{name}{parts}"));
+    }
+    if patterns.is_empty() {
+        return;
+    }
+
+    let start = node.span.start() as usize;
+    let indent = structure::indent_of(text, start);
+    let mut new = String::new();
+    for it in &patterns {
+        new.push_str(&format!("{indent}    {it} => todo!(),\n"));
+    }
+    let close = ends_at(node.span) - 1;
+    let last = text[..close].trim_end().len();
+    let comma = match arms.last() {
+        Some(it) if !text[..last].ends_with(',') && !text[..ends_at(it.body)].ends_with('}') => ",",
+        _ => "",
+    };
+    let edit = (last, close, format!("{comma}\n{new}{indent}"));
+    let title = if patterns.len() == 1 { format!("Add the arm `{}`", patterns[0]) } else { format!("Add the {} missing arms", patterns.len()) };
+    all.push((title, vec![edit]));
+}
+
+fn ends_at(span: Span) -> usize {
+    (span.start() + span.len()) as usize
+}
+
+struct Arm {
+    pattern: Span,
+    has_guard: bool,
+    body: Span,
+}
+
+fn arms_of(text: &str, node: &Node) -> Vec<Arm> {
+    let mut arms = Vec::new();
+    for &(form, span) in &node.children[1..] {
+        // The arms may be in a list of their own.
+        let mut at = span.start() as usize;
+        while form != Form::Absent && at < ends_at(span) {
+            at += syntax::trivia_len(&text.as_bytes()[at..]);
+            let nodes = cursor::nodes(text, at);
+            let Some(arm) = nodes.all.iter().rev().find(|it| it.form == Form::Arm && it.span.start() as usize == at) else {
+                at += 1;
+                continue;
+            };
+            arms.push(Arm {
+                pattern: arm.children[0].1,
+                has_guard: arm.children[1].0 != Form::Absent,
+                body: arm.children[2].1,
+            });
+            at = ends_at(arm.span).max(at + 1);
+        }
+    }
+    arms
+}
+
+/// The variants that the arms name, and what stands before those names. It is `None` if an arm takes all.
+fn covered<'a>(text: &'a str, arms: &[Arm]) -> Option<(Vec<&'a str>, Option<&'a str>)> {
+    let (mut names, mut prefix) = (Vec::new(), None);
+    for arm in arms {
+        if arm.has_guard {
+            continue;
+        }
+        let pattern = part(text, arm.pattern).unwrap_or("");
+        let all = tokens(pattern);
+        for one in alternatives(&all) {
+            // `&`, and the name before an `@`, say nothing.
+            let start = one.iter().position(|it| it.kind == TokenKind::At).map_or(0, |it| it + 1);
+            let path: Vec<&Token> = one[start..]
+                .iter()
+                .skip_while(|it| matches!(it.kind, TokenKind::And | TokenKind::Mut | TokenKind::Ref))
+                .take_while(|it| matches!(it.kind, TokenKind::Identifier | TokenKind::ColonColon | TokenKind::SelfType | TokenKind::Crate))
+                .collect();
+            let (Some(first), Some(last)) = (path.first(), path.last()) else {
+                // `_`, or a pattern of something other than an enum.
+                return None;
+            };
+            let name = &pattern[last.start..last.end];
+            if !name.starts_with(|it: char| it.is_ascii_uppercase()) {
+                return None;
+            }
+            names.push(name);
+            prefix = Some(&pattern[first.start..last.start]);
+        }
+    }
+    Some((names, prefix))
+}
+
+fn alternatives(all: &[Token]) -> Vec<&[Token]> {
+    let (mut found, mut start, mut depth) = (Vec::new(), 0, 0);
+    for (index, it) in all.iter().enumerate() {
+        match it.kind {
+            TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => depth -= 1,
+            TokenKind::Or if depth == 0 => {
+                if index > start {
+                    found.push(&all[start..index]);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&all[start..]);
+    found
+}
+
+/// The enum that the expression ending there has, maybe behind references.
+fn enum_of(body: &Body<'_>, end: u32) -> Option<ItemId> {
+    let inference = &body.types.inference.inner;
+    let (_, types) = types_before(body, end);
+    for mut ty in types {
+        loop {
+            match inference.head(ty) {
+                Head::Named(id) => {
+                    if let Some(ItemKind::Type(it)) = body.session.items().find(id).map(|it| it.kind())
+                        && it.is_enum()
+                    {
+                        return Some(id);
+                    }
+                    break;
+                }
+                Head::Reference(_) => match inference.children(ty).last() {
+                    Some(inner) => ty = *inner,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
+/// How the code there names an item, with `::` after it.
+fn path_of(session: &Session, home: ItemId, id: ItemId, name: &str) -> String {
+    if meaning::named(session, home, &[name]).is_some_and(|it| it == Meaning::Item(id)) {
+        return format!("{name}::");
+    }
+    let names = session.definitions().paths_to(name);
+    for path in names {
+        let parts: Vec<&str> = path.split("::").collect();
+        if meaning::named(session, home, &parts).is_some_and(|it| it == Meaning::Item(id)) {
+            return format!("{path}::");
+        }
+    }
+    format!("{name}::")
+}
+
+/// A field gets the variable of its name, if there is one.
+fn add_fields(reader: &mut Reader<'_>, nodes: &Nodes, offset: usize, all: &mut Actions) {
+    let text = reader.text;
+    let Some(node) = nodes.all.iter().rev().find(|it| it.form == Form::StructLiteral) else {
+        return;
+    };
+    let has_base = node.children.get(2).is_some_and(|it| it.0 != Form::Absent);
+    // Further in, some field's value is meant.
+    if has_base || (offset > ends_at(node.children[0].1) && offset < ends_at(node.span) && nodes.all.last().is_some_and(|it| it.span != node.span)) {
+        return;
+    }
+    let around = reader.around(node.span);
+    let home = home(reader, &around);
+    let nothing = Span::new(u32::MAX, 0);
+    let Some((_, _, missing)) = missing_fields(reader, home, node, &around, nothing) else {
+        return;
+    };
+    if missing.is_empty() {
+        return;
+    }
+
+    let mut variables = Vec::new();
+    if let Some(outer) = nodes.body
+        && let Some(index) = around.first()
+        && let Some(body) = reader.body(*index)
+    {
+        let scopes = cursor::scopes(text, outer);
+        for it in body.types.tree.declarations() {
+            let at = body.placed(it.name());
+            if scopes.reaches(at, node.span.start() as usize) {
+                variables.extend(part(text, at));
+            }
+        }
+    }
+    let values: Vec<String> = missing
+        .iter()
+        .map(|it| if variables.contains(it) { String::from(*it) } else { format!("{it}: todo!()") })
+        .collect();
+
+    let close = ends_at(node.span) - 1;
+    let last = text[..close].trim_end().len();
+    let comma = if text[..last].ends_with(',') || text[..last].ends_with('{') { "" } else { "," };
+    let whole = part(text, node.span).unwrap_or("");
+    let new = if whole.contains('\n') {
+        let indent = structure::indent_of(text, close);
+        let lines: Vec<String> = values.iter().map(|it| format!("\n{indent}    {it},")).collect();
+        format!("{comma}{}\n{indent}", lines.concat())
+    } else {
+        format!("{comma} {} ", values.join(", "))
+    };
+    let title = format!("Add the missing field{}", if missing.len() == 1 { "" } else { "s" });
+    all.push((title, vec![(last, close, new)]));
+}

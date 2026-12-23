@@ -1,0 +1,317 @@
+//! Inlay hints: the types of variables, of a chain's steps and of closures' results, and parameters' names.
+//! They follow rust-analyzer's defaults.
+
+use crate::bodies::{self, Body, holds};
+use crate::crates::Crates;
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use crate::meaning::{Reader, part};
+use crate::source;
+use base::{ItemId, Span};
+use std::collections::{HashMap, HashSet};
+use syntax::{AnyNode, Form};
+use typeck::{Callee, ExprKind};
+use types::{Head, Ty};
+
+const TYPE: i64 = 1;
+const PARAMETER: i64 = 2;
+
+/// A longer type is shown with `…` in its innermost brackets.
+const MOST_CHARS: usize = 25;
+
+/// Names that say nothing of their argument.
+const PLAIN_NAMES: [&str; 6] = ["predicate", "value", "pat", "rhs", "other", "self"];
+
+/// Those of the bodies that reach into the bytes from `from` to `to`.
+pub fn of_file(
+    crates: &Crates,
+    position: usize,
+    module: usize,
+    text: &str,
+    (from, to): (usize, usize),
+    lines: &Lines<'_>,
+) -> Json {
+    let mut reader = Reader::new(&crates.all[position], module, text);
+    let (mut all, mut parameters) = (Vec::new(), HashMap::new());
+    for index in 0..reader.places.len() {
+        let place = &reader.places[index];
+        let kept = place.item.clone();
+        let syntax::ItemKind::Function(function) = kept.item().kind() else {
+            continue;
+        };
+        let Some(written) = function.body() else {
+            continue;
+        };
+        let body = bodies::out_of(reader.session, &place.through, written.span());
+        let (start, end) = (body.start() as usize, (body.start() + body.len()) as usize);
+        // What a macro made isn't in the file.
+        if start > to || end < from || part(text, body) != Some(written.as_str()) {
+            continue;
+        }
+        let Some(types) = reader.body(index) else {
+            continue;
+        };
+        let Ok(tree) = syntax::parse_body(written.as_str()) else {
+            continue;
+        };
+        let mut hints = Hints {
+            crates,
+            body: types,
+            text,
+            lines,
+            origin: body.start(),
+            nodes: HashMap::new(),
+            calls: HashMap::new(),
+            annotated: Vec::new(),
+            parameters: &mut parameters,
+            all: &mut all,
+        };
+        hints.read_types();
+        hints.walk(tree.root());
+        hints.add_variables(body);
+    }
+    Json::List(all)
+}
+
+struct Hints<'a, 'b> {
+    crates: &'a Crates,
+    body: &'b Body<'a>,
+    text: &'a str,
+    lines: &'b Lines<'a>,
+    /// Where the body starts in the file.
+    origin: u32,
+    /// By its start and length, the innermost expression there.
+    nodes: HashMap<(u32, u32), usize>,
+    calls: HashMap<(u32, u32), Vec<ItemId>>,
+    /// The patterns that have a written type.
+    annotated: Vec<Span>,
+    /// Of each function that was called so far.
+    parameters: &'b mut HashMap<ItemId, Vec<String>>,
+    all: &'b mut Vec<Json>,
+}
+
+impl<'a, 'b> Hints<'a, 'b> {
+    fn read_types(&mut self) {
+        for (index, (kind, _, span)) in self.body.types.tree.nodes().iter().enumerate() {
+            let span = self.body.placed(*span);
+            let key = (span.start(), span.len());
+            self.nodes.entry(key).or_insert(index);
+            if let ExprKind::Call(Callee::Item(id, _) | Callee::Dyn(id, _), _) = kind {
+                self.calls.entry(key).or_insert_with(Vec::new).push(*id);
+            }
+        }
+    }
+
+    fn walk(&mut self, root: AnyNode<'_>) {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            let children = node.children();
+            match node.form() {
+                Form::LetStatement | Form::Parameter => {
+                    if children.element(1).form() != Form::Absent {
+                        self.annotated.push(self.in_file(children.element(0)));
+                    }
+                }
+                Form::Closure => {
+                    let (result, clauses, body) = (children.element(2), children.element(3), children.element(4));
+                    if result.form() == Form::Absent
+                        && clauses.children().len() == 0
+                        && body.form() == Form::Block
+                    {
+                        self.add_result(self.in_file(body));
+                    }
+                }
+                Form::Call => {
+                    let name = last_name(part(self.text, self.in_file(children.element(0))).unwrap_or(""));
+                    self.add_names(node, name, children.element(1), false);
+                }
+                Form::MethodCall => {
+                    self.add_step(children.element(0));
+                    let name = part(self.text, self.in_file(children.element(1))).unwrap_or("");
+                    self.add_names(node, last_name(name), children.element(2), true);
+                }
+                Form::FieldAccess | Form::Await => self.add_step(children.element(0)),
+                _ => {}
+            }
+            for index in 0..children.len() {
+                pending.push(children.element(index));
+            }
+        }
+    }
+
+    fn in_file(&self, node: AnyNode<'_>) -> Span {
+        Span::new(self.origin + node.span().start(), node.span().len())
+    }
+
+    fn add_variables(&mut self, body: Span) {
+        let mut seen = HashSet::new();
+        for it in self.body.types.tree.declarations() {
+            let name = self.body.placed(it.name());
+            let Some(word) = part(self.text, name) else {
+                continue;
+            };
+            // One that a macro wrote itself is at the macro's call.
+            let is_name = !word.is_empty() && word.chars().all(|it| it.is_alphanumeric() || it == '_');
+            let end = (name.start() + name.len()) as usize;
+            let after = self.text.get(end..).unwrap_or("").trim_start();
+            // In a macro's arguments, no tree says whether there is a type.
+            let has_type = after.starts_with(':') && !after.starts_with("::");
+            if !is_name
+                || name.start() < body.start()
+                || has_type
+                || self.annotated.iter().any(|outer| holds(*outer, name))
+                || !seen.insert(name.start())
+            {
+                continue;
+            }
+            if let Some(ty) = self.type_name(it.ty()) {
+                self.add_type(end, ": ", &ty, false);
+            }
+        }
+    }
+
+    /// After a step of a chain that goes on in the next line.
+    fn add_step(&mut self, receiver: AnyNode<'_>) {
+        let span = self.in_file(receiver);
+        let end = (span.start() + span.len()) as usize;
+        let rest = self.text.get(end..).unwrap_or("");
+        let gap = &rest[..rest.len() - rest.trim_start().len()];
+        if !gap.contains('\n') || !rest.trim_start().starts_with('.') || receiver.form() == Form::StructLiteral {
+            return;
+        }
+        if let Some(ty) = self.type_at(span) {
+            self.add_type(end, "", &ty, true);
+        }
+    }
+
+    fn add_result(&mut self, body: Span) {
+        if let Some(ty) = self.type_at(body) {
+            let before = self.text.get(..body.start() as usize).unwrap_or("");
+            self.add_type(before.trim_end().len(), " -> ", &ty, false);
+        }
+    }
+
+    /// Before each argument whose own text doesn't say what it is for.
+    fn add_names(&mut self, call: AnyNode<'_>, name: &str, arguments: AnyNode<'_>, is_method: bool) {
+        let span = self.in_file(call);
+        let Some(ids) = self.calls.get(&(span.start(), span.len())) else {
+            return;
+        };
+        let is_named = |id: &&ItemId| self.body.session.items().find(**id).is_some_and(|it| it.name() == name);
+        let Some(&id) = ids.iter().find(is_named) else {
+            return;
+        };
+        if !self.parameters.contains_key(&id) {
+            self.parameters.insert(id, source::parameters(self.crates, id));
+        }
+        let names = self.parameters[&id].clone();
+        let skipped = is_method && names.first().is_some_and(|it| it == "self");
+        let names = if skipped { &names[1..] } else { &names[..] };
+
+        let arguments = arguments.children();
+        for (index, parameter) in names.iter().enumerate() {
+            if index >= arguments.len() {
+                break;
+            }
+            let span = self.in_file(arguments.element(index));
+            let argument = part(self.text, span).unwrap_or("");
+            if is_obvious(parameter, argument, name, names.len()) {
+                continue;
+            }
+            self.all.push(object(vec![
+                ("position", self.lines.position(span.start() as usize)),
+                ("label", Json::Text(format!("{parameter}:"))),
+                ("kind", Json::Number(PARAMETER)),
+                ("paddingRight", Json::Bool(true)),
+            ]));
+        }
+    }
+
+    fn type_at(&self, span: Span) -> Option<String> {
+        let index = *self.nodes.get(&(span.start(), span.len()))?;
+        self.type_name(self.body.types.tree.nodes()[index].1)
+    }
+
+    fn type_name(&self, ty: Ty) -> Option<String> {
+        if matches!(self.body.types.inference.inner.head(ty), Head::Error | Head::Unknown(_)) {
+            return None;
+        }
+        self.body.name_of(ty)
+    }
+
+    fn add_type(&mut self, at: usize, before: &str, ty: &str, is_apart: bool) {
+        self.all.push(object(vec![
+            ("position", self.lines.position(at)),
+            ("label", Json::Text(format!("{before}{}", shortened(ty)))),
+            ("kind", Json::Number(TYPE)),
+            ("paddingLeft", Json::Bool(is_apart)),
+            ("tooltip", Json::text(ty)),
+        ]));
+    }
+}
+
+/// `c` of `a::b::c::<T>`.
+fn last_name(path: &str) -> &str {
+    let path = match path.find("::<") {
+        Some(at) if path.ends_with('>') => &path[..at],
+        _ => path,
+    };
+    path.rsplit("::").next().unwrap_or(path).trim()
+}
+
+/// Whether the argument or the function already says the parameter's name.
+fn is_obvious(parameter: &str, argument: &str, function: &str, count: usize) -> bool {
+    let parameter = parameter.trim_start_matches('_');
+    if parameter.chars().count() <= 1 || PLAIN_NAMES.contains(&parameter) {
+        return true;
+    }
+    if count == 1 && (function == parameter || function.ends_with(&format!("_{parameter}"))) {
+        return true;
+    }
+    // `&mut self.count` is named `count`, and `it.name()` is named `name`.
+    let argument = argument.trim_start_matches('&').trim_start();
+    let argument = argument.strip_prefix("mut ").unwrap_or(argument).trim_start_matches('*');
+    let argument = argument.strip_suffix("()").unwrap_or(argument);
+    let is_plain = argument.chars().all(|it| it.is_alphanumeric() || matches!(it, '_' | '.' | ':'));
+    if !is_plain {
+        return false;
+    }
+    let last = argument.rsplit(|it: char| it == '.' || it == ':').next().unwrap_or("");
+    let last = last.to_lowercase();
+    last == parameter
+        || last.starts_with(&format!("{parameter}_"))
+        || last.ends_with(&format!("_{parameter}"))
+        || parameter.starts_with(&format!("{last}_"))
+        || parameter.ends_with(&format!("_{last}"))
+}
+
+/// Replaces what is in the innermost brackets until the type is short enough.
+fn shortened(ty: &str) -> String {
+    let mut ty = String::from(ty);
+    while ty.chars().count() > MOST_CHARS {
+        let Some((start, end)) = innermost(&ty) else {
+            break;
+        };
+        ty = format!("{}…{}", &ty[..start], &ty[end..]);
+    }
+    ty
+}
+
+/// What is in the deepest `<..>` that has more than a `…`. The `>` of an `->` closes nothing.
+fn innermost(ty: &str) -> Option<(usize, usize)> {
+    let (mut open, mut best, mut depth) = (Vec::new(), None, 0);
+    let mut before = ' ';
+    for (at, it) in ty.char_indices() {
+        if it == '<' {
+            open.push(at + 1);
+        } else if it == '>' && before != '-' {
+            let start = open.pop()?;
+            if &ty[start..at] != "…" && open.len() + 1 > depth {
+                depth = open.len() + 1;
+                best = Some((start, at));
+            }
+        }
+        before = it;
+    }
+    best
+}

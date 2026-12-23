@@ -1,0 +1,391 @@
+//! Which crate a file is in, from its `BUILD.bazel`. Bazel never runs, so only what a rule writes as plain
+//! strings counts.
+
+use std::fs;
+
+/// The crates that may declare intrinsics, system calls and lang items.
+const LIBRARY: [&str; 7] = ["core", "os", "access", "heap", "global", "alloc", "std"];
+
+/// In a row, before they are taken to go in a circle.
+const MOST_ALIASES: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub name: String,
+    /// The path of its root module, which no two crates share.
+    pub root: String,
+    /// The folder and the rule's name of each dependency.
+    pub deps: Vec<(String, String)>,
+    pub is_library: bool,
+    pub edition: Option<u16>,
+    pub features: Vec<String>,
+    pub variables: Vec<(String, String)>,
+}
+
+#[derive(Clone, Default)]
+struct Rule {
+    kind: String,
+    name: String,
+    /// The label that an `alias` stands for. Of a choice, it is the default.
+    actual: Option<String>,
+    root: Option<String>,
+    deps: Vec<String>,
+    test_deps: Vec<String>,
+    logic: Option<String>,
+    /// Of a logic: each library's label, and then its name.
+    libraries: Vec<String>,
+    /// Of an antt library.
+    folder: Option<String>,
+    edition: Option<u16>,
+    features: Vec<String>,
+    variables: Vec<(String, String)>,
+}
+
+/// `rattle` is this repository's folder of that name, which labels of `@rattle` lead to.
+pub fn crate_of(path: &str, rattle: &str) -> Found {
+    let mut folder = parent(path);
+    while let Some(it) = folder {
+        if let Ok(text) = fs::read_to_string(&format!("{it}/BUILD.bazel")) {
+            let mut all = Vec::new();
+            for rule in rules(&text) {
+                // Another kind may be a macro that makes a program. Most have no crate of their own.
+                let is_crate = matches!(rule.kind.as_str(), "rattle_library" | "rattle_binary");
+                if (is_crate || !rule.deps.is_empty())
+                    && let Some(found) = found_in(it, &rule, rattle)
+                {
+                    all.push((is_crate, found));
+                }
+            }
+            all.sort_by_key(|it| !it.0);
+            return chosen(path, all).unwrap_or_else(|| alone(path, rattle));
+        }
+        folder = parent(it);
+    }
+    alone(path, rattle)
+}
+
+/// The folder of the `BUILD.bazel` that a file belongs to.
+pub fn package_of(path: &str) -> Option<&str> {
+    let mut folder = parent(path);
+    while let Some(it) = folder {
+        if exists(&format!("{it}/BUILD.bazel")) {
+            return Some(it);
+        }
+        folder = parent(it);
+    }
+    None
+}
+
+/// The root of the crate that has this file in its `specs/`, `lemmas/` or `proofs/`.
+pub fn root_beside(path: &str) -> Option<String> {
+    let it = package_of(path)?;
+    let roots = [format!("{it}/src/lib.rt"), format!("{it}/src/main.rt")];
+    roots.into_iter().find(|it| exists(it))
+}
+
+/// The folder with the modules of an antt library that a crate's proofs can import by this name.
+pub fn antt_library(name: &str, root: &str, rattle: &str) -> Option<String> {
+    let mut logic = package_of(root).and_then(|it| {
+        let text = fs::read_to_string(&format!("{it}/BUILD.bazel")).ok()?;
+        let label = rules(&text).into_iter().find_map(|it| it.logic)?;
+        Some(resolve(&label, it, top_of(it), rattle))
+    });
+    for _ in 0..MOST_ALIASES {
+        let folder = logic.map_or(format!("{rattle}/bazel"), |it| it.0);
+        let text = fs::read_to_string(&format!("{folder}/BUILD.bazel")).ok()?;
+        for rule in &rules(&text) {
+            for pair in rule.libraries.chunks_exact(2) {
+                if pair[1].as_str() == name {
+                    let (package, rule) = resolve(&pair[0], &folder, top_of(&folder), rattle);
+                    return Some(sources_of(&package, &rule));
+                }
+            }
+        }
+        if folder == format!("{rattle}/bazel") {
+            return None;
+        }
+        logic = None;
+    }
+    None
+}
+
+/// The libraries that come with antt share a package.
+fn sources_of(package: &str, name: &str) -> String {
+    if let Ok(text) = fs::read_to_string(&format!("{package}/BUILD.bazel"))
+        && let Some(folder) = rules(&text).into_iter().find(|it| it.name == name).and_then(|it| it.folder)
+    {
+        return format!("{package}/{folder}/src");
+    }
+    format!("{package}/src")
+}
+
+/// The crate with this root, or else the first whose folder has the file.
+fn chosen(path: &str, all: Vec<(bool, Found)>) -> Option<Found> {
+    if let Some((_, found)) = all.iter().find(|it| it.1.root == path) {
+        return Some(found.clone());
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if matches!(name, "main.rt" | "lib.rt") {
+        return None;
+    }
+    for (_, found) in all {
+        if let Some(sources) = parent(&found.root)
+            && path.starts_with(&format!("{sources}/"))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The crate that a label leads to. Its rule may be a macro of the package's own.
+pub fn crate_at(folder: &str, name: &str, rattle: &str) -> Option<Found> {
+    let (mut folder, mut name) = (String::from(folder), String::from(name));
+    for _ in 0..MOST_ALIASES {
+        let text = fs::read_to_string(&format!("{folder}/BUILD.bazel")).ok()?;
+        let rule = rules(&text).into_iter().find(|it| it.name == name)?;
+        match &rule.actual {
+            Some(label) => (folder, name) = resolve(label, &folder, top_of(&folder), rattle),
+            None => return found_in(&folder, &rule, rattle),
+        }
+    }
+    None
+}
+
+/// A file that no rule has is a crate of its own.
+fn alone(path: &str, rattle: &str) -> Found {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.split('.').next().unwrap_or(file);
+    let mut name = String::new();
+    for it in stem.chars() {
+        name.push(if it.is_ascii_alphanumeric() { it } else { '_' });
+    }
+    Found {
+        name,
+        root: String::from(path),
+        deps: vec![library(rattle, "core"), library(rattle, "std")],
+        is_library: false,
+        edition: None,
+        features: Vec::new(),
+        variables: Vec::new(),
+    }
+}
+
+fn library(rattle: &str, name: &str) -> (String, String) {
+    (format!("{rattle}/library/{name}"), String::from(name))
+}
+
+pub fn parent(path: &str) -> Option<&str> {
+    let (folder, _) = path.rsplit_once('/')?;
+    if folder.is_empty() { None } else { Some(folder) }
+}
+
+fn exists(path: &str) -> bool {
+    fs::metadata(path).is_ok()
+}
+
+fn found_in(folder: &str, rule: &Rule, rattle: &str) -> Option<Found> {
+    let top = top_of(folder);
+    let inside = folder.strip_prefix(top).unwrap_or("");
+    let mut candidates = Vec::new();
+    if let Some(root) = &rule.root {
+        candidates.push(format!("{folder}/{root}"));
+    }
+    for name in ["lib.rt", "main.rt", "lib.rs", "main.rs"] {
+        candidates.push(format!("{folder}/src/{name}"));
+    }
+    // The bootstrap writes generated sources here.
+    candidates.push(format!("{top}/build{inside}/src/lib.rt"));
+    let root = candidates.into_iter().find(|it| exists(it))?;
+
+    let name = String::from(rule.name.split('.').next().unwrap_or(""));
+    let is_library = LIBRARY.contains(&name.as_str())
+        && folder == format!("{rattle}/library/{name}").as_str();
+    let mut deps = Vec::new();
+    if folder != format!("{rattle}/library/core").as_str() {
+        deps.push(library(rattle, "core"));
+    }
+    for label in rule.deps.iter().chain(rule.test_deps.iter()) {
+        let dep = resolve(label, folder, top, rattle);
+        if !deps.contains(&dep) {
+            deps.push(dep);
+        }
+    }
+    Some(Found {
+        name,
+        root,
+        deps,
+        is_library,
+        edition: rule.edition,
+        features: rule.features.clone(),
+        variables: rule.variables.clone(),
+    })
+}
+
+/// The folder of the Bazel module.
+fn top_of(folder: &str) -> &str {
+    let mut at = folder;
+    loop {
+        if exists(&format!("{at}/MODULE.bazel")) {
+            return at;
+        }
+        match parent(at) {
+            Some(above) => at = above,
+            None => return folder,
+        }
+    }
+}
+
+fn resolve(label: &str, folder: &str, top: &str, rattle: &str) -> (String, String) {
+    let (base, rest) = match label.strip_prefix("@rattle//") {
+        Some(rest) => (rattle, rest),
+        None => match label.strip_prefix("//") {
+            Some(rest) => (top, rest),
+            None => {
+                return (
+                    String::from(folder),
+                    String::from(label.strip_prefix(":").unwrap_or(label)),
+                );
+            }
+        },
+    };
+    let (package, name) = match rest.split_once(':') {
+        Some(both) => both,
+        None => (rest, rest.rsplit('/').next().unwrap_or(rest)),
+    };
+    let folder = if package.is_empty() { String::from(base) } else { format!("{base}/{package}") };
+    (folder, String::from(name))
+}
+
+/// The rules of a file that have a name, whatever their kind.
+fn rules(text: &str) -> Vec<Rule> {
+    let mut all = Vec::new();
+    let mut at = 0;
+    for line in text.split('\n') {
+        let start = at;
+        at += line.len() + 1;
+        let mut reader = Reader { bytes: text.as_bytes(), at: start };
+        let kind = reader.word();
+        if kind.is_empty() || reader.peek() != b'(' {
+            continue;
+        }
+        reader.at += 1;
+        let mut rule = reader.rule();
+        if !rule.name.is_empty() {
+            rule.kind = kind;
+            all.push(rule);
+        }
+    }
+    all
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> u8 {
+        self.bytes.get(self.at).copied().unwrap_or(0)
+    }
+
+    fn skip_space(&mut self) {
+        loop {
+            match self.peek() {
+                b' ' | b'\n' | b'\r' | b'\t' => self.at += 1,
+                b'#' => {
+                    while self.at < self.bytes.len() && self.peek() != b'\n' {
+                        self.at += 1;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn rule(&mut self) -> Rule {
+        let mut rule = Rule::default();
+        loop {
+            self.skip_space();
+            let word = self.word();
+            self.skip_space();
+            if word.is_empty() || self.peek() != b'=' {
+                return rule;
+            }
+            self.at += 1;
+            let values = self.strings();
+            let first = values.first().cloned();
+            match word.as_str() {
+                "name" => rule.name = first.unwrap_or_default(),
+                "actual" => {
+                    let default = values.iter().position(|it| it.as_str() == "//conditions:default");
+                    rule.actual = match default {
+                        Some(position) => values.get(position + 1).cloned(),
+                        None => first,
+                    };
+                }
+                "root" => rule.root = first,
+                "deps" => rule.deps = values,
+                "test_deps" => rule.test_deps = values,
+                "logic" => rule.logic = first,
+                "libraries" => rule.libraries = values,
+                "folder" => rule.folder = first,
+                "crate_edition" => rule.edition = first.and_then(|it| it.parse::<u16>().ok()),
+                "crate_features" => rule.features = values,
+                "crate_env" => {
+                    for pair in values.chunks_exact(2) {
+                        rule.variables.push((pair[0].clone(), pair[1].clone()));
+                    }
+                }
+                _ => {}
+            }
+            if self.peek() != b',' {
+                return rule;
+            }
+            self.at += 1;
+        }
+    }
+
+    fn word(&mut self) -> String {
+        let mut word = String::new();
+        while self.peek().is_ascii_alphanumeric() || self.peek() == b'_' {
+            word.push(self.peek() as char);
+            self.at += 1;
+        }
+        word
+    }
+
+    /// The strings of one argument, up to the comma or bracket that ends it.
+    fn strings(&mut self) -> Vec<String> {
+        let (mut all, mut depth) = (Vec::new(), 0);
+        while self.at < self.bytes.len() {
+            self.skip_space();
+            match self.peek() {
+                b'"' => all.push(self.string()),
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    self.at += 1;
+                }
+                b')' | b']' | b'}' if depth == 0 => return all,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    self.at += 1;
+                }
+                b',' if depth == 0 => return all,
+                _ => self.at += 1,
+            }
+        }
+        all
+    }
+
+    fn string(&mut self) -> String {
+        self.at += 1;
+        let start = self.at;
+        while self.at < self.bytes.len() && !matches!(self.peek(), b'"' | b'\n') {
+            self.at += if self.peek() == b'\\' { 2 } else { 1 };
+        }
+        let end = self.at.min(self.bytes.len());
+        self.at += 1;
+        String::from(std::str::from_utf8(&self.bytes[start..end]).unwrap_or(""))
+    }
+}

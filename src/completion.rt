@@ -1,0 +1,981 @@
+//! What could be written at a place.
+//!
+//! The text there rarely parses while someone types. So the compiler is given the file as it would be with a
+//! made-up name in place of the word, and is asked about that. See [`trial`].
+
+use crate::attributes::{ATTRIBUTES, DERIVES};
+use crate::bodies::Body;
+use crate::crates::Crates;
+use crate::cursor::{self, Cursor, Node};
+use crate::imports;
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use crate::meaning::{self, Meaning, Reader, part};
+use crate::source;
+use base::{ItemId, Span};
+use driver::Session;
+use resolve::Listed;
+use std::collections::HashSet;
+use syntax::{Form, TokenKind};
+use types::{FloatTy, Head, IntTy, ItemKind, LangItem, Scalar, Ty};
+
+/// The made-up name.
+const NAME: &str = "rattle_lsp_name";
+
+/// A name that has to be imported is offered once this many letters are there.
+const LETTERS_TO_IMPORT: usize = 3;
+const MOST_IMPORTS: usize = 100;
+
+// The protocol's numbers.
+const METHOD: i64 = 2;
+const FUNCTION: i64 = 3;
+const FIELD: i64 = 5;
+const VARIABLE: i64 = 6;
+const INTERFACE: i64 = 8;
+const MODULE: i64 = 9;
+const ENUM: i64 = 13;
+const KEYWORD: i64 = 14;
+const SNIPPET: i64 = 15;
+const VARIANT: i64 = 20;
+const CONSTANT: i64 = 21;
+const STRUCT: i64 = 22;
+const TYPE_PARAMETER: i64 = 25;
+
+/// The groups of a list, the best first.
+const LOCAL: u32 = 0;
+const OWN: u32 = 1;
+const OF_TRAIT: u32 = 2;
+const AROUND: u32 = 3;
+const WORD: u32 = 4;
+const IMPORTED: u32 = 5;
+
+const STATEMENTS: [(&str, &str); 8] = [
+    ("let", "let $0"),
+    ("while", "while $1 {\n    $0\n}"),
+    ("for", "for $1 in $2 {\n    $0\n}"),
+    ("loop", "loop {\n    $0\n}"),
+    ("return", "return $0"),
+    ("break", "break"),
+    ("continue", "continue"),
+    ("fn", "fn $1($2) {\n    $0\n}"),
+];
+
+const EXPRESSIONS: [(&str, &str); 7] = [
+    ("if", "if $1 {\n    $0\n}"),
+    ("if let", "if let $1 = $2 {\n    $0\n}"),
+    ("match", "match $1 {\n    $0\n}"),
+    ("unsafe", "unsafe { $0 }"),
+    ("move", "move |$1| $0"),
+    ("true", "true"),
+    ("false", "false"),
+];
+
+const ITEMS: [(&str, &str); 13] = [
+    ("fn", "fn $1($2) {\n    $0\n}"),
+    ("struct", "struct $1 {\n    $0\n}"),
+    ("enum", "enum $1 {\n    $0\n}"),
+    ("impl", "impl $1 {\n    $0\n}"),
+    ("trait", "trait $1 {\n    $0\n}"),
+    ("mod", "mod $0"),
+    ("use", "use $0"),
+    ("const", "const $1: $2 = $0;"),
+    ("static", "static $1: $2 = $0;"),
+    ("type", "type $1 = $0;"),
+    ("pub", "pub $0"),
+    ("unsafe", "unsafe $0"),
+    ("extern", "extern $0"),
+];
+
+/// What comes after a `.` and changes the expression before it, which `{}` stands for.
+const POSTFIXES: [(&str, &str); 14] = [
+    ("if", "if {} {\n    $0\n}"),
+    ("ifl", "if let $1 = {} {\n    $0\n}"),
+    ("while", "while {} {\n    $0\n}"),
+    ("match", "match {} {\n    $0\n}"),
+    ("for", "for ${1:it} in {} {\n    $0\n}"),
+    ("let", "let $0 = {};"),
+    ("letm", "let mut $0 = {};"),
+    ("not", "!{}"),
+    ("ref", "&{}"),
+    ("refm", "&mut {}"),
+    ("deref", "*{}"),
+    ("some", "Some({})"),
+    ("ok", "Ok({})"),
+    ("err", "Err({})"),
+];
+
+/// The text with a made-up name at the cursor, and with whatever else makes it parse best.
+pub fn trial(text: &str, cursor: &Cursor) -> String {
+    let next = text[cursor.end..].trim_start();
+    let endings: &[&str] = if cursor.last() == TokenKind::Dot {
+        if next.starts_with('(') { &["", ";"] } else { &["()", "();", "() {}", "() {};"] }
+    } else {
+        &["", ";", " {}", ": ()", " => (),"]
+    };
+    let mut endings: Vec<String> = endings.iter().map(|it| String::from(*it)).collect();
+    // The brackets that were opened last may have no end yet.
+    let mut closers = String::from(if cursor.last() == TokenKind::Dot && !next.starts_with('(') { "()" } else { "" });
+    for it in cursor.open.iter().rev() {
+        closers.push(match it.kind {
+            TokenKind::OpenParen => ')',
+            TokenKind::OpenBracket => ']',
+            _ => '}',
+        });
+        endings.push(closers.clone());
+        endings.push(format!("{closers};"));
+        if it.kind == TokenKind::OpenBrace {
+            break;
+        }
+    }
+    let mut best: Option<(usize, String)> = None;
+    // Where the body starts, and how much text is after it.
+    let mut body = None;
+    for ending in &endings {
+        let written = format!("{}{NAME}{ending}{}", &text[..cursor.start], &text[cursor.end..]);
+        let nodes = cursor::nodes(&written, cursor.start);
+        if body.is_none() {
+            body = nodes.body.map(|it| {
+                (it.start() as usize, written.len() - (it.start() + it.len()) as usize)
+            });
+        }
+        if best.as_ref().is_none_or(|it| nodes.errors < it.0) {
+            best = Some((nodes.errors, written));
+        }
+        if nodes.errors == 0 {
+            break;
+        }
+    }
+
+    // What is after the cursor may never parse with it. Without that, what is before it mostly does.
+    if let Some((errors, _)) = &best
+        && *errors > 0
+        && let Some((start, after)) = body
+    {
+        for (inner, outer) in [("", ""), ("", ";"), (" {}", "")] {
+            let call = if cursor.last() == TokenKind::Dot { "()" } else { "" };
+            let mut written = format!("{}{NAME}{call}{inner}", &text[..cursor.start]);
+            for (index, it) in cursor.open.iter().rev().enumerate() {
+                if it.start < start {
+                    break;
+                }
+                match it.kind {
+                    TokenKind::OpenParen => written.push(')'),
+                    TokenKind::OpenBracket => written.push(']'),
+                    _ => {
+                        let follows_paren = index > 0 || inner.is_empty();
+                        written.push_str(if follows_paren { outer } else { "" });
+                        written.push('}');
+                    }
+                }
+            }
+            written.push_str(&text[text.len() - after..]);
+            let errors = cursor::nodes(&written, cursor.start).errors;
+            if best.as_ref().is_none_or(|it| errors < it.0) {
+                best = Some((errors, written));
+            }
+        }
+    }
+    best.map_or(String::from(text), |it| it.1)
+}
+
+/// `text` is the trial that the crate has now, and `cursor` and `lines` are of the text that the editor has.
+pub fn of_place(
+    crates: &Crates,
+    (position, module): (usize, usize),
+    text: &str,
+    real: &str,
+    cursor: &Cursor,
+    lines: &Lines<'_>,
+    has_snippets: bool,
+) -> Json {
+    let reader = Reader::new(&crates.all[position], module, text);
+    let word = Span::new(cursor.start as u32, NAME.len() as u32);
+    let around = reader.around(word);
+    let home = around.first().map_or(reader.module.id(), |it| reader.places[*it].id);
+    let mut list = List {
+        crates,
+        session: reader.session,
+        home,
+        range: lines.range(cursor.start, cursor.end),
+        has_snippets,
+        has_call: real[cursor.end..].starts_with('('),
+        in_import: false,
+        lines,
+        real,
+        seen: HashSet::new(),
+        all: Vec::new(),
+    };
+    list.fill(reader, cursor, word, &around);
+    object(vec![("isIncomplete", Json::Bool(true)), ("items", Json::List(list.all))])
+}
+
+/// The rest of an item that the editor has selected.
+pub fn details(crates: &Crates, item: &Json) -> Json {
+    let mut members = item.members().to_vec();
+    if let Some(it) = meaning_in(item.get("data")).and_then(|it| source::of(crates, &it))
+        && !it.docs.is_empty()
+    {
+        let docs = object(vec![("kind", Json::text("markdown")), ("value", Json::Text(it.docs))]);
+        members.push((String::from("documentation"), docs));
+    }
+    Json::Object(members)
+}
+
+fn data_of(meaning: &Meaning) -> Json {
+    let (id, variant, name) = match meaning {
+        Meaning::Item(id) => (id, None, None),
+        Meaning::Variant { owner, position } => (owner, Some(*position), None),
+        Meaning::Field { owner, variant, name } => (owner, *variant, Some(name.as_str())),
+        _ => return Json::Null,
+    };
+    // A JSON number may lose some of its bits on the way.
+    object(vec![
+        ("id", Json::Text(format!("{}", id.to_bits()))),
+        ("variant", variant.map_or(Json::Null, |it| Json::count(it as usize))),
+        ("field", name.map_or(Json::Null, Json::text)),
+    ])
+}
+
+fn meaning_in(data: &Json) -> Option<Meaning> {
+    let owner = ItemId::from_bits(data.get("id").as_str()?.parse::<u64>().ok()?);
+    let variant = data.get("variant").as_usize().map(|it| it as u32);
+    Some(match (data.get("field").as_str(), variant) {
+        (Some(name), _) => Meaning::Field { owner, variant, name: String::from(name) },
+        (None, Some(position)) => Meaning::Variant { owner, position },
+        (None, None) => Meaning::Item(owner),
+    })
+}
+
+struct List<'a> {
+    crates: &'a Crates,
+    session: &'a Session,
+    /// The innermost item around the cursor, or the module.
+    home: ItemId,
+    range: Json,
+    has_snippets: bool,
+    /// Whether arguments are there already.
+    has_call: bool,
+    in_import: bool,
+    lines: &'a Lines<'a>,
+    /// The text that the editor has.
+    real: &'a str,
+    seen: HashSet<String>,
+    all: Vec<Json>,
+}
+
+struct Offer<'a> {
+    label: &'a str,
+    kind: i64,
+    group: u32,
+    /// What is shown beside the name.
+    detail: String,
+    /// What is written, if it isn't the name, with places to go to.
+    snippet: Option<String>,
+    meaning: Option<Meaning>,
+    /// Other edits, and where the name comes from.
+    more: Option<(Json, String)>,
+}
+
+impl<'a> Offer<'a> {
+    fn new(label: &'a str, kind: i64, group: u32) -> Offer<'a> {
+        Offer { label, kind, group, detail: String::new(), snippet: None, meaning: None, more: None }
+    }
+}
+
+impl<'a> List<'a> {
+    fn fill(&mut self, mut reader: Reader<'_>, cursor: &Cursor, word: Span, around: &[usize]) {
+        if self.in_attribute(cursor) {
+            return;
+        }
+        let text = reader.text;
+        if cursor.last() == TokenKind::Dot {
+            if let Some(&index) = around.first()
+                && let Some(mut body) = Body::of(reader.session, &reader.places[index])
+            {
+                self.add_members(&mut body, cursor);
+            }
+            return;
+        }
+        let file = syntax::parse_file(text);
+        if let Some(mut path) = meaning::imported(file.items(), word) {
+            self.in_import = true;
+            path.pop();
+            if path.is_empty() {
+                self.add_listed(self.session.definitions().names_around(self.home), AROUND);
+                self.add_words(&[("crate", "crate::"), ("super", "super::"), ("self", "self::")]);
+            } else {
+                self.add_inside(&reader, &path, around);
+            }
+            return;
+        }
+        if cursor.last() == TokenKind::ColonColon {
+            let mut path = meaning::path_to(text, word);
+            path.pop();
+            self.add_inside(&reader, &path, around);
+            return;
+        }
+
+        let nodes = cursor::nodes(text, cursor.start);
+        // A pattern after `let` may start with a variant.
+        let is_pattern = matches!(cursor.last(), TokenKind::Let)
+            && self.real[cursor.start..].starts_with(|it: char| it.is_ascii_uppercase());
+        if !is_pattern && is_new_name(&nodes.all, cursor) {
+            return;
+        }
+        if let Some((node, inner)) = nodes.innermost(&[Form::StructLiteral, Form::StructPattern])
+            && inner == 1
+            && is_field_name(&nodes.all)
+        {
+            self.add_missing_fields(&reader, node, around, word);
+            return;
+        }
+        let in_body = nodes.body.is_some();
+        if in_body && let Some(&index) = around.first() {
+            self.add_locals(&mut reader, index, cursor);
+        }
+        for &index in around {
+            if let Some(list) = crate::structure::generics(reader.places[index].item.item()) {
+                for index in 0..list.len() {
+                    let name = list.element(index).name();
+                    self.offer(Offer::new(name.as_str(), TYPE_PARAMETER, LOCAL));
+                }
+            }
+        }
+        if reader.self_type(around).is_some() {
+            self.offer(Offer::new("Self", TYPE_PARAMETER, OWN));
+        }
+        let is_item = !in_body
+            && matches!(
+                cursor.last(),
+                TokenKind::End
+                    | TokenKind::CloseBrace
+                    | TokenKind::Semicolon
+                    | TokenKind::CloseBracket
+                    | TokenKind::OpenBrace
+                    | TokenKind::Pub
+            );
+        if is_item {
+            self.add_words(&ITEMS);
+        }
+
+        for index in 0..reader.places.len() {
+            let place = &reader.places[index];
+            if !place.is_made
+                && let Some(outer) = around.first()
+                && place.through.len() == reader.places[*outer].through.len() + 1
+                && crate::bodies::holds(reader.places[*outer].span, place.span)
+                && let Some(name) = crate::structure::name_of(place.item.item())
+            {
+                self.offer_item(name.as_str(), Meaning::Item(place.id), AROUND);
+            }
+        }
+        let mut near = self.session.definitions().names_around(self.home);
+        if is_item {
+            near.retain(|it| it.is_macro);
+        }
+        self.add_listed(near, AROUND);
+        if is_item {
+            return;
+        }
+        for name in meaning::PRIMITIVES {
+            self.offer(Offer::new(name, STRUCT, WORD));
+        }
+        self.add_words(&[("crate", "crate::"), ("super", "super::")]);
+        if in_body {
+            let starts = matches!(
+                cursor.last(),
+                TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::Semicolon
+            );
+            if starts {
+                self.add_words(&STATEMENTS);
+            }
+            if !matches!(cursor.last(), TokenKind::Colon | TokenKind::Arrow | TokenKind::As) {
+                self.add_words(&EXPRESSIONS);
+            }
+        }
+        self.add_importable(cursor);
+    }
+
+    fn offer(&mut self, it: Offer<'_>) {
+        // A macro may have the name of a module, as `vec` has.
+        if !self.seen.insert(String::from(it.label)) {
+            return;
+        }
+        let written = it.snippet.unwrap_or(String::from(it.label));
+        let is_snippet = written.contains('$') && self.has_snippets;
+        let written = if is_snippet { written } else { without_stops(&written) };
+        let edit = object(vec![("range", self.range.clone()), ("newText", Json::Text(written))]);
+        let mut members = vec![
+            ("label", Json::text(it.label)),
+            ("kind", Json::Number(it.kind)),
+            ("sortText", Json::Text(format!("{}{}", it.group, it.label))),
+            ("textEdit", edit),
+        ];
+        if is_snippet {
+            members.push(("insertTextFormat", Json::Number(2)));
+        }
+        if !it.detail.is_empty() {
+            members.push(("detail", Json::Text(it.detail)));
+        }
+        if let Some(meaning) = it.meaning {
+            members.push(("data", data_of(&meaning)));
+        }
+        if let Some((edits, from)) = it.more {
+            members.push(("additionalTextEdits", edits));
+            if !from.is_empty() {
+                members.push(("labelDetails", object(vec![("detail", Json::Text(format!(" ({from})")))])));
+            }
+        }
+        self.all.push(object(members));
+    }
+
+    fn add_words(&mut self, words: &[(&str, &str)]) {
+        for (word, snippet) in words {
+            let mut offer = Offer::new(word, KEYWORD, WORD);
+            offer.snippet = Some(String::from(*snippet));
+            self.offer(offer);
+        }
+    }
+
+    fn add_listed(&mut self, all: Vec<Listed>, group: u32) {
+        for it in all {
+            self.offer_listed(&it, group, None);
+        }
+    }
+
+    fn offer_listed(&mut self, it: &Listed, group: u32, more: Option<(Json, String)>) {
+        let name = it.name.rsplit("::").next().unwrap_or("");
+        if it.is_macro {
+            let name = name.trim_end_matches('!');
+            // One that `derive` runs has a trait's name.
+            if name.starts_with(|it: char| it.is_ascii_uppercase()) {
+                return;
+            }
+            let mut offer = Offer::new(name, FUNCTION, group);
+            offer.meaning = Some(Meaning::Item(it.id));
+            offer.more = more;
+            let shown = format!("{name}!");
+            if !self.in_import {
+                offer.label = shown.as_str();
+                let (open, close) = if name == "vec" { ("[", "]") } else { ("(", ")") };
+                offer.snippet = Some(format!("{name}!{open}$0{close}"));
+            }
+            self.offer(offer);
+            return;
+        }
+        let meaning = match it.variant {
+            Some(position) => Meaning::Variant { owner: it.id, position },
+            None => Meaning::Item(it.id),
+        };
+        self.offer_with(name, meaning, group, more);
+    }
+
+    fn offer_item(&mut self, name: &str, meaning: Meaning, group: u32) {
+        self.offer_with(name, meaning, group, None);
+    }
+
+    fn offer_with(&mut self, name: &str, meaning: Meaning, group: u32, more: Option<(Json, String)>) {
+        let mut offer = Offer::new(name, MODULE, group);
+        offer.more = more;
+        match &meaning {
+            Meaning::Variant { owner, position } => {
+                offer.kind = VARIANT;
+                if let Some(ItemKind::Type(it)) = self.session.items().find(*owner).map(|it| it.kind())
+                    && let Some(variant) = it.variants().get(*position as usize)
+                    && !self.in_import
+                    && !self.has_call
+                    && !variant.fields().is_empty()
+                {
+                    let is_tuple = variant.fields()[0].name().starts_with(|it: char| it.is_ascii_digit());
+                    offer.snippet = Some(if is_tuple { format!("{name}($0)") } else { format!("{name} {{ $0 }}") });
+                }
+            }
+            Meaning::Item(id) => {
+                if let Some(item) = self.session.items().find(*id) {
+                    offer.kind = match item.kind() {
+                        ItemKind::Type(it) if it.is_enum() => ENUM,
+                        ItemKind::Trait(_) => INTERFACE,
+                        ItemKind::Function(it) if it.receiver().is_some() => METHOD,
+                        ItemKind::Function(_) => FUNCTION,
+                        ItemKind::Const(_) | ItemKind::Static(_) | ItemKind::ThreadLocal(_) => CONSTANT,
+                        _ => STRUCT,
+                    };
+                    if let ItemKind::Function(_) = item.kind() {
+                        match source::signature(self.crates, *id) {
+                            Some(shown) => {
+                                offer.detail = shown;
+                                if !self.has_call && !self.in_import {
+                                    offer.snippet = Some(self.call(name, *id, false));
+                                }
+                            }
+                            // The compiler has a trait's constant as a function.
+                            None => offer.kind = CONSTANT,
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        offer.meaning = Some(meaning);
+        self.offer(offer);
+    }
+
+    /// A call with a place for each argument. `has_receiver` says that the first comes before the name.
+    fn call(&self, name: &str, id: ItemId, has_receiver: bool) -> String {
+        let mut places = Vec::new();
+        for (index, it) in source::parameters(self.crates, id).iter().enumerate() {
+            if index == 0 && has_receiver {
+                continue;
+            }
+            let shown = it.trim_start_matches('_');
+            places.push(format!("${{{}:{}}}", places.len() + 1, if shown.is_empty() { "_" } else { shown }));
+        }
+        if places.is_empty() { format!("{name}()$0") } else { format!("{name}({})$0", places.join(", ")) }
+    }
+
+    fn add_members(&mut self, body: &mut Body<'_>, cursor: &Cursor) {
+        let count = cursor.before.len();
+        if count < 2 {
+            return;
+        }
+        let end = cursor.before[count - 2].end as u32;
+        let (longest, types) = types_before(body, end);
+        for ty in &types {
+            self.add_fields(body, *ty);
+        }
+        for ty in &types {
+            for owner in self.session.owners_for(body.id, &mut body.types.inference, *ty) {
+                self.add_of_owner(owner, true);
+            }
+        }
+        if longest > 0 {
+            let value = String::from(&self.real[(end - longest) as usize..end as usize]);
+            self.add_postfixes(&value, (end - longest) as usize, cursor.start);
+        }
+    }
+
+    fn add_postfixes(&mut self, value: &str, from: usize, to: usize) {
+        for (name, shape) in POSTFIXES {
+            let removed = object(vec![("range", self.lines.range(from, to)), ("newText", Json::text(""))]);
+            let mut offer = Offer::new(name, SNIPPET, WORD);
+            offer.detail = without_stops(&shape.replace("{}", value));
+            offer.snippet = Some(shape.replace("{}", &value.replace('$', "\\$")));
+            offer.more = Some((Json::List(vec![removed]), String::new()));
+            self.offer(offer);
+        }
+    }
+
+    fn add_fields(&mut self, body: &Body<'_>, ty: Ty) {
+        let inference = &body.types.inference.inner;
+        match inference.head(ty) {
+            Head::Named(owner) => {
+                if let Some(ItemKind::Type(it)) = self.session.items().find(owner).map(|it| it.kind())
+                    && !it.is_enum()
+                    && let Some(only) = it.variants().first()
+                {
+                    for field in only.fields() {
+                        if self.session.definitions().can_see(self.home, field.visibility()) {
+                            self.offer_field(owner, None, field.name(), None);
+                        }
+                    }
+                }
+            }
+            Head::Tuple => {
+                for (index, it) in inference.children(ty).iter().enumerate() {
+                    let name = format!("{index}");
+                    let mut offer = Offer::new(name.as_str(), FIELD, LOCAL);
+                    offer.detail = body.name_of(*it).unwrap_or(String::new());
+                    self.offer(offer);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn offer_field(&mut self, owner: ItemId, variant: Option<u32>, name: &str, snippet: Option<String>) {
+        let meaning = Meaning::Field { owner, variant, name: String::from(name) };
+        let mut offer = Offer::new(name, FIELD, LOCAL);
+        if let Some(it) = source::of(self.crates, &meaning)
+            && let Some((_, ty)) = it.header.split_once(": ")
+        {
+            offer.detail = String::from(ty);
+        }
+        offer.snippet = snippet;
+        offer.meaning = Some(meaning);
+        self.offer(offer);
+    }
+
+    /// Those of an impl or a trait. After a `.`, only what takes `self`.
+    fn add_of_owner(&mut self, owner: ItemId, is_after_dot: bool) {
+        let Some(item) = self.session.items().find(owner) else {
+            return;
+        };
+        // Nothing may call `drop` itself.
+        if item.lang() == Some(LangItem::Drop) {
+            return;
+        }
+        let (mut ids, group) = match item.kind() {
+            ItemKind::Impl(it) => (it.members().to_vec(), if it.implements().is_some() { OF_TRAIT } else { OWN }),
+            ItemKind::Trait(it) => {
+                let mut ids = it.methods().to_vec();
+                ids.extend_from_slice(it.final_methods());
+                ids.extend_from_slice(it.constants());
+                (ids, OF_TRAIT)
+            }
+            _ => return,
+        };
+        ids.dedup();
+        for id in ids {
+            let Some(member) = self.session.items().find(id) else {
+                continue;
+            };
+            if group == OWN && !self.session.definitions().can_see(self.home, member.visibility()) {
+                continue;
+            }
+            if !is_after_dot {
+                self.offer_item(member.name(), Meaning::Item(id), group);
+                continue;
+            }
+            if let ItemKind::Function(it) = member.kind()
+                && it.receiver().is_some()
+            {
+                let mut offer = Offer::new(member.name(), METHOD, group);
+                offer.detail = source::signature(self.crates, id).unwrap_or(String::new());
+                if !self.has_call {
+                    offer.snippet = Some(self.call(member.name(), id, true));
+                }
+                offer.meaning = Some(Meaning::Item(id));
+                self.offer(offer);
+            }
+        }
+    }
+
+    /// What is in a module, an enum, a type or a trait.
+    fn add_inside(&mut self, reader: &Reader<'_>, path: &[&str], around: &[usize]) {
+        let session = self.session;
+        let mut owners = Vec::new();
+        if path == ["Self"] {
+            owners.extend(reader.self_type(around));
+        } else {
+            for (id, variant) in session.definitions().meanings(self.home, path) {
+                if variant.is_none() {
+                    owners.push(id);
+                }
+            }
+        }
+        for &id in &owners {
+            self.add_listed(session.definitions().members_of(self.home, id), OWN);
+            if self.in_import {
+                continue;
+            }
+            match session.items().find(id).map(|it| (it, it.kind())) {
+                Some((_, ItemKind::Type(_))) => self.add_of_head(Head::Named(id)),
+                Some((item, ItemKind::Alias(ty))) => self.add_of_head(item.own_table().head_at(*ty)),
+                Some((_, ItemKind::Trait(_))) => self.add_of_owner(id, false),
+                _ => {}
+            }
+        }
+        if let [name] = path
+            && owners.is_empty()
+            && !self.in_import
+        {
+            if let Some(head) = head_of(session, name) {
+                self.add_of_head(head);
+            }
+            self.add_of_bounds(reader, name, around);
+        }
+    }
+
+    fn add_of_head(&mut self, head: Head) {
+        let session = self.session;
+        for id in session.definitions().inherent_impls(head) {
+            self.add_of_owner(id, false);
+        }
+        // The trait has what an impl leaves out.
+        for item in session.items().all() {
+            if let ItemKind::Impl(it) = item.kind()
+                && let Some(bound) = it.implements()
+                && item.own_table().head_at(it.self_ty()) == head
+                && let Head::Bound { trait_id, .. } = item.own_table().head_at(bound)
+            {
+                self.add_of_owner(trait_id, false);
+            }
+        }
+    }
+
+    /// Those of the traits that a type parameter is declared with.
+    fn add_of_bounds(&mut self, reader: &Reader<'_>, name: &str, around: &[usize]) {
+        for &index in around {
+            let Some(Meaning::Generic { header, .. }) = reader.generic(index, name) else {
+                continue;
+            };
+            let bounds = header.split_once(':').map_or("", |it| it.1);
+            for bound in bounds.split('+') {
+                let end = bound.find('<').unwrap_or(bound.len());
+                let path: Vec<&str> = bound[..end].trim().split("::").collect();
+                if let Some(Meaning::Item(id)) = meaning::named(self.session, self.home, &path) {
+                    self.add_of_owner(id, false);
+                }
+            }
+        }
+    }
+
+    fn add_locals(&mut self, reader: &mut Reader<'_>, index: usize, cursor: &Cursor) {
+        let text = reader.text;
+        let kept = reader.places[index].item.clone();
+        let Some(written) = (match kept.item().kind() {
+            syntax::ItemKind::Function(it) => it.body(),
+            _ => None,
+        }) else {
+            return;
+        };
+        let span = crate::bodies::out_of(reader.session, &reader.places[index].through, written.span());
+        let scopes = cursor::scopes(text, span);
+        let Some(body) = reader.body(index) else {
+            return;
+        };
+        let mut found = Vec::new();
+        for it in body.types.tree.declarations() {
+            let at = body.placed(it.name());
+            if let Some(name) = part(text, at)
+                && name != NAME
+                && name.starts_with(|it: char| it.is_alphabetic() || it == '_')
+                && name.chars().all(|it| it.is_alphanumeric() || it == '_')
+                && scopes.reaches(at, cursor.start)
+            {
+                found.push((at.start(), String::from(name), body.name_of(it.ty())));
+            }
+        }
+        // A later one hides an earlier.
+        found.sort_by_key(|it| std::cmp::Reverse(it.0));
+        for (_, name, ty) in found {
+            let mut offer = Offer::new(name.as_str(), VARIABLE, LOCAL);
+            offer.detail = ty.unwrap_or(String::new());
+            self.offer(offer);
+        }
+    }
+
+    fn add_missing_fields(&mut self, reader: &Reader<'_>, node: &Node, around: &[usize], word: Span) {
+        let Some((owner, variant, names)) = missing_fields(reader, self.home, node, around, word) else {
+            return;
+        };
+        for name in names {
+            let snippet = if node.form == Form::StructPattern { None } else { Some(format!("{name}: $0")) };
+            self.offer_field(owner, variant, name, snippet);
+        }
+    }
+
+    fn add_importable(&mut self, cursor: &Cursor) {
+        let start = &self.real[cursor.start..cursor.end];
+        if start.len() < LETTERS_TO_IMPORT {
+            return;
+        }
+        let mut all = self.session.definitions().importable(start);
+        all.truncate(MOST_IMPORTS);
+        for it in all {
+            // One of the crate's root is written with its path.
+            let path = it.name.trim_end_matches('!');
+            let (at, added) = imports::addition(self.real, cursor.start, path);
+            let edit = object(vec![("range", self.lines.range(at, at)), ("newText", Json::Text(added))]);
+            self.offer_listed(&it, IMPORTED, Some((Json::List(vec![edit]), format!("use {path}"))));
+        }
+    }
+
+    /// Whether the cursor is in an attribute. It adds what fits there.
+    fn in_attribute(&mut self, cursor: &Cursor) -> bool {
+        let mut inside = None;
+        for (depth, it) in cursor.open.iter().enumerate() {
+            let index = cursor.before.iter().position(|other| other.start == it.start).unwrap_or(0);
+            let before = |back: usize| index.checked_sub(back).map(|it| cursor.before[it].kind);
+            let is_one = before(1) == Some(TokenKind::Pound)
+                || before(1) == Some(TokenKind::Bang) && before(2) == Some(TokenKind::Pound);
+            if it.kind == TokenKind::OpenBracket && is_one {
+                inside = Some((depth, index));
+            }
+        }
+        let Some((depth, index)) = inside else {
+            return false;
+        };
+        if cursor.open.len() == depth + 1 {
+            for it in &ATTRIBUTES {
+                let mut offer = Offer::new(it.name, KEYWORD, WORD);
+                offer.detail = String::from(it.docs);
+                offer.snippet = Some(String::from(it.snippet));
+                self.offer(offer);
+            }
+        } else if let Some(name) = cursor.before.get(index + 1)
+            && matches!(&self.real[name.start..name.end], "derive" | "derive_where")
+        {
+            for name in DERIVES {
+                self.offer(Offer::new(name, INTERFACE, OWN));
+            }
+        }
+        true
+    }
+}
+
+/// The length of the expression that ends at an offset, its type, and those that it leads to by `*`. The
+/// checker looks for a method that it doesn't know in each of them, and leaves an expression for each.
+pub fn types_before(body: &Body<'_>, end: u32) -> (u32, Vec<Ty>) {
+    let (mut longest, mut types): (u32, Vec<Ty>) = (0, Vec::new());
+    for (_, ty, span) in body.types.tree.nodes() {
+        let span = body.placed(*span);
+        if span.start() + span.len() != end || span.len() < longest {
+            continue;
+        }
+        if span.len() > longest {
+            longest = span.len();
+            types.clear();
+        }
+        if !types.contains(ty) {
+            types.push(*ty);
+        }
+    }
+    (longest, types)
+}
+
+/// A snippet's text, with nothing where its places are and with the names that they suggest.
+fn without_stops(snippet: &str) -> String {
+    let (mut out, mut rest) = (String::new(), snippet);
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(inner) = rest.strip_prefix('{')
+            && let Some(end) = inner.find('}')
+        {
+            out.push_str(inner[..end].split_once(':').map_or("", |it| it.1));
+            rest = &inner[end + 1..];
+        } else {
+            rest = rest.trim_start_matches(|it: char| it.is_ascii_digit());
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether the word is one that the code declares.
+fn is_new_name(nodes: &[Node], cursor: &Cursor) -> bool {
+    if matches!(
+        cursor.last(),
+        TokenKind::Fn
+            | TokenKind::Struct
+            | TokenKind::Enum
+            | TokenKind::Trait
+            | TokenKind::Mod
+            | TokenKind::TypeKeyword
+            | TokenKind::Let
+            | TokenKind::Mut
+            | TokenKind::Const
+            | TokenKind::Static
+            | TokenKind::For
+    ) {
+        // `impl A for B` and `&mut B` have names that exist.
+        return !matches!(cursor.last(), TokenKind::For | TokenKind::Mut)
+            || nodes.iter().any(|it| matches!(it.form, Form::For | Form::Binding));
+    }
+    let mut outer = nodes.iter().rev();
+    outer.next();
+    let Some(node) = outer.next() else {
+        return false;
+    };
+    match node.form {
+        // Its name comes before its type.
+        Form::Field => node.children.get(3).is_some_and(|it| it.0 != Form::Absent) && node.inner == Some(3),
+        Form::Parameter => node.inner == Some(0),
+        Form::TypeParameter | Form::Variant => node.inner == Some(1),
+        _ => false,
+    }
+}
+
+/// Whether the innermost place in a struct literal or pattern is a field's name.
+fn is_field_name(nodes: &[Node]) -> bool {
+    for it in nodes.iter().rev() {
+        match it.form {
+            Form::FieldValue | Form::FieldPattern => return it.inner == Some(0) || it.children.len() < 2 || it.children[1].0 == Form::Absent,
+            Form::StructLiteral | Form::StructPattern => return true,
+            Form::Token | Form::List | Form::Binding => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The type and the variant of a struct's literal or pattern, and the fields that it lacks. `word` is being
+/// written, so it doesn't count as one that it has.
+pub fn missing_fields<'a>(
+    reader: &Reader<'a>,
+    home: ItemId,
+    node: &Node,
+    around: &[usize],
+    word: Span,
+) -> Option<(ItemId, Option<u32>, Vec<&'a str>)> {
+    let path = part(reader.text, node.children[0].1)?;
+    let names: Vec<&str> = path.split("::").collect();
+    let meaning = if names == ["Self"] {
+        reader.self_type(around).map(Meaning::Item)
+    } else {
+        meaning::named(reader.session, home, &names)
+    };
+    let (owner, variant) = match meaning? {
+        Meaning::Item(id) => (id, None),
+        Meaning::Variant { owner, position } => (owner, Some(position)),
+        _ => return None,
+    };
+    let session: &'a Session = reader.session;
+    let ItemKind::Type(it) = session.items().find(owner)?.kind() else {
+        return None;
+    };
+    let written = written_fields(reader.text, node, word);
+    let mut missing = Vec::new();
+    for field in it.variants().get(variant.unwrap_or(0) as usize)?.fields() {
+        if !written.contains(&field.name()) && session.definitions().can_see(home, field.visibility()) {
+            missing.push(field.name());
+        }
+    }
+    Some((owner, variant, missing))
+}
+
+/// The names of the fields that a literal or a pattern has, without the word.
+fn written_fields<'a>(text: &'a str, node: &Node, word: Span) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    let whole = part(text, node.children[1].1).unwrap_or("");
+    let (origin, mut at) = (node.children[1].1.start() as usize, 0);
+    while at < whole.len() {
+        at += syntax::trivia_len(&whole.as_bytes()[at..]);
+        if at >= whole.len() {
+            break;
+        }
+        let end = crate::structure::end_of_element(whole, at);
+        let name = whole[at..end].split(|it: char| !(it.is_alphanumeric() || it == '_')).next().unwrap_or("");
+        if origin + at != word.start() as usize {
+            names.push(name);
+        }
+        at = end + 1;
+    }
+    names
+}
+
+/// A type that nothing declares, by its name.
+fn head_of(session: &Session, name: &str) -> Option<Head> {
+    let int = |it: IntTy| Some(Head::Scalar(Scalar::Int(it)));
+    match name {
+        "bool" => Some(Head::Scalar(Scalar::Bool)),
+        "char" => Some(Head::Scalar(Scalar::Char)),
+        "f32" => Some(Head::Scalar(Scalar::Float(FloatTy::Binary32))),
+        "f64" => Some(Head::Scalar(Scalar::Float(FloatTy::Binary64))),
+        "str" => Some(Head::Named(session.items().lang(LangItem::RefStr)?)),
+        "u8" => int(IntTy::U8),
+        "u16" => int(IntTy::U16),
+        "u32" => int(IntTy::U32),
+        "u64" => int(IntTy::U64),
+        "u128" => int(IntTy::U128),
+        "usize" => int(IntTy::Usize),
+        "i8" => int(IntTy::I8),
+        "i16" => int(IntTy::I16),
+        "i32" => int(IntTy::I32),
+        "i64" => int(IntTy::I64),
+        "i128" => int(IntTy::I128),
+        "isize" => int(IntTy::Isize),
+        _ => None,
+    }
+}

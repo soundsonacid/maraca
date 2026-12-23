@@ -1,0 +1,32 @@
+//! `file:` addresses.
+
+pub fn to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let (mut path, mut at) = (Vec::new(), 0);
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let Some(digits) = rest.get(at + 1..at + 3)
+            && let Ok(byte) = u8::from_str_radix(digits, 16)
+        {
+            path.push(byte);
+            at += 3;
+        } else {
+            path.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(path).ok()
+}
+
+pub fn of_path(path: &str) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}

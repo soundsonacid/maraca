@@ -1,0 +1,327 @@
+//! What is around a place in a text, whether or not the text parses.
+
+use base::Span;
+use syntax::{AnyNode, Form, TokenKind};
+
+#[derive(Clone, Copy)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct Cursor {
+    /// The word at the offset, which is empty if there is none.
+    pub start: usize,
+    pub end: usize,
+    /// The tokens before that word.
+    pub before: Vec<Token>,
+    /// Those of them that are brackets and aren't closed before it.
+    pub open: Vec<Token>,
+}
+
+/// Gives `None` in a comment, a string or a number.
+pub fn at(text: &str, offset: usize) -> Option<Cursor> {
+    let bytes = text.as_bytes();
+    let (mut before, mut open, mut at): (Vec<Token>, Vec<Token>, usize) = (Vec::new(), Vec::new(), 0);
+    loop {
+        let start = at + syntax::trivia_len(&bytes[at.min(bytes.len())..]);
+        let (kind, len) = syntax::first_token(&bytes[start.min(bytes.len())..]);
+        if offset < start || matches!(kind, TokenKind::End) {
+            // A comment's last line may end at the offset.
+            let skipped = &text[at.min(offset)..offset];
+            let line = skipped.rsplit('\n').next().unwrap_or("");
+            let in_block = skipped.rfind("/*").is_some_and(|it| !skipped[it..].contains("*/"));
+            if line.trim_start().starts_with("//") || in_block {
+                return None;
+            }
+            return Some(Cursor { start: offset, end: offset, before, open });
+        }
+        let end = start + len.max(1);
+        if offset <= end && syntax::is_word(bytes[start]) && kind != TokenKind::Quoted {
+            if bytes[start].is_ascii_digit() {
+                return None;
+            }
+            return Some(Cursor { start, end, before, open });
+        }
+        if start < offset && offset < end {
+            return None;
+        }
+        if offset == start {
+            return Some(Cursor { start: offset, end: offset, before, open });
+        }
+        let token = Token { kind, start, end };
+        match kind {
+            TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => open.push(token),
+            TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
+                open.pop();
+            }
+            _ => {}
+        }
+        before.push(token);
+        at = end;
+    }
+}
+
+/// All of a text's.
+pub fn tokens(text: &str) -> Vec<Token> {
+    let (bytes, mut all, mut at) = (text.as_bytes(), Vec::new(), 0);
+    loop {
+        at += syntax::trivia_len(&bytes[at.min(bytes.len())..]);
+        let (kind, len) = syntax::first_token(&bytes[at.min(bytes.len())..]);
+        if matches!(kind, TokenKind::End) {
+            return all;
+        }
+        all.push(Token { kind, start: at, end: at + len.max(1) });
+        at += len.max(1);
+    }
+}
+
+/// The call whose arguments are around an offset.
+pub struct Call {
+    /// The function's name.
+    pub name: Token,
+    pub is_method: bool,
+    /// How many arguments are before the offset's.
+    pub index: usize,
+}
+
+pub fn call(text: &str, offset: usize) -> Option<Call> {
+    let (mut tokens, mut open) = (tokens(text), Vec::new());
+    tokens.retain(|it| it.start < offset);
+    for (index, it) in tokens.iter().enumerate() {
+        match it.kind {
+            TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
+                // How many commas are right inside it.
+                open.push((index, 0usize));
+            }
+            TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
+                open.pop();
+            }
+            TokenKind::Comma => {
+                if let Some(last) = open.last_mut() {
+                    last.1 += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (index, commas) in open.into_iter().rev() {
+        if tokens[index].kind == TokenKind::OpenBrace {
+            return None;
+        }
+        if tokens[index].kind == TokenKind::OpenParen
+            && let Some(before) = before_types(&tokens[..index])
+            && let Some(name) = tokens[..before].last()
+            && matches!(name.kind, TokenKind::Identifier | TokenKind::SelfType)
+        {
+            let outer = if before < 2 { TokenKind::End } else { tokens[before - 2].kind };
+            if outer == TokenKind::Fn {
+                return None;
+            }
+            return Some(Call {
+                name: *name,
+                is_method: outer == TokenKind::Dot,
+                index: commas,
+            });
+        }
+    }
+    None
+}
+
+/// How many of the tokens are left without a `::<..>` at their end.
+fn before_types(tokens: &[Token]) -> Option<usize> {
+    if tokens.last()?.kind != TokenKind::Gt {
+        return Some(tokens.len());
+    }
+    let mut depth = 0usize;
+    for index in (0..tokens.len()).rev() {
+        match tokens[index].kind {
+            TokenKind::Gt => depth += 1,
+            TokenKind::Shr => depth += 2,
+            TokenKind::Lt => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return if index > 0 && tokens[index - 1].kind == TokenKind::ColonColon {
+                Some(index - 1)
+            } else {
+                None
+            };
+        }
+    }
+    None
+}
+
+impl Cursor {
+    pub fn last(&self) -> TokenKind {
+        self.before.last().map_or(TokenKind::End, |it| it.kind)
+    }
+}
+
+/// A part of the syntax, with its span in the file.
+pub struct Node {
+    pub form: Form,
+    pub span: Span,
+    pub children: Vec<(Form, Span)>,
+    /// Which child has the offset, if one does.
+    pub inner: Option<usize>,
+}
+
+pub struct Nodes {
+    /// Those that have the offset, from the outside in.
+    pub all: Vec<Node>,
+    /// The syntax errors of the file and of the bodies around the offset.
+    pub errors: usize,
+    /// The innermost function body, with its braces.
+    pub body: Option<Span>,
+}
+
+pub fn nodes(text: &str, offset: usize) -> Nodes {
+    let mut nodes = Nodes { all: Vec::new(), errors: 0, body: None };
+    nodes.read_items(text, 0, offset);
+    nodes
+}
+
+impl Nodes {
+    /// `text` starts at `origin` in the file. It is all of it, or an item in a body.
+    fn read_items(&mut self, text: &str, origin: usize, offset: usize) {
+        let file = syntax::parse_file(text);
+        self.errors += file.errors().len();
+        self.descend(file.root(), text, origin, offset);
+    }
+
+    fn descend(&mut self, root: AnyNode<'_>, text: &str, origin: usize, offset: usize) {
+        let mut node = root;
+        loop {
+            let span = Span::new(origin as u32 + node.span().start(), node.span().len());
+            if let Some(body) = node.function_body()
+                && has(body.span(), origin, offset)
+            {
+                let start = origin + body.span().start() as usize;
+                self.body = Some(Span::new(start as u32, body.span().len()));
+                match syntax::parse_body(body.as_str()) {
+                    Ok(tree) => self.descend(tree.root(), body.as_str(), start, offset),
+                    Err(_) => self.errors += 1,
+                }
+                return;
+            }
+            if node.form() == Form::ItemStatement {
+                let start = node.span().start() as usize;
+                let own = &text[start..start + node.span().len() as usize];
+                self.read_items(own, origin + start, offset);
+                return;
+            }
+            let (all, mut children, mut inner) = (node.children(), Vec::new(), None);
+            for index in 0..all.len() {
+                let child = all.element(index);
+                let span = child.span();
+                children.push((child.form(), Span::new(origin as u32 + span.start(), span.len())));
+                if child.form() != Form::Absent && has(span, origin, offset) {
+                    inner = Some(index);
+                }
+            }
+            self.all.push(Node { form: node.form(), span, children, inner });
+            match inner {
+                Some(index) => node = all.element(index),
+                None => return,
+            }
+        }
+    }
+
+    /// The innermost node of one of these forms, and which of its children has the offset.
+    pub fn innermost(&self, forms: &[Form]) -> Option<(&Node, usize)> {
+        for it in self.all.iter().rev() {
+            if forms.contains(&it.form)
+                && let Some(inner) = it.inner
+            {
+                return Some((it, inner));
+            }
+        }
+        None
+    }
+}
+
+fn has(span: Span, origin: usize, offset: usize) -> bool {
+    let start = origin + span.start() as usize;
+    span.len() > 0 && start <= offset && offset <= start + span.len() as usize
+}
+
+/// Where names that a body declares can be used.
+pub struct Scopes {
+    /// Each has the whole of a place where a name that it declares means something.
+    spans: Vec<Span>,
+    /// The spans that a `let` has from its start to its end. Its names mean something only after it.
+    lets: Vec<Span>,
+    /// What a `for` loops over. The checker has a variable of its own there.
+    iterated: Vec<Span>,
+}
+
+pub fn scopes(text: &str, body: Span) -> Scopes {
+    let mut scopes = Scopes { spans: Vec::new(), lets: Vec::new(), iterated: Vec::new() };
+    let start = body.start() as usize;
+    let Some(written) = text.get(start..start + body.len() as usize) else {
+        return scopes;
+    };
+    let Ok(tree) = syntax::parse_body(written) else {
+        return scopes;
+    };
+    let placed = |span: Span| Span::new(body.start() + span.start(), span.len());
+    let mut pending = vec![tree.root()];
+    while let Some(node) = pending.pop() {
+        let children = node.children();
+        match node.form() {
+            Form::Block | Form::Closure | Form::Arm => scopes.spans.push(placed(node.span())),
+            // What the condition declares doesn't reach the `else`.
+            Form::If => {
+                let end = children.element(1).span();
+                let length = end.start() + end.len() - node.span().start();
+                scopes.spans.push(placed(Span::new(node.span().start(), length)));
+            }
+            Form::While => scopes.spans.push(placed(node.span())),
+            Form::For => {
+                scopes.spans.push(placed(node.span()));
+                scopes.iterated.push(placed(children.element(2).span()));
+            }
+            Form::LetStatement => scopes.lets.push(placed(node.span())),
+            _ => {}
+        }
+        for index in 0..children.len() {
+            pending.push(children.element(index));
+        }
+    }
+    scopes
+}
+
+impl Scopes {
+    /// Whether a name that is declared at a span can be used at an offset after it.
+    pub fn reaches(&self, declared: Span, offset: usize) -> bool {
+        let holds = |outer: &Span, start: usize, end: usize| {
+            outer.start() as usize <= start && end <= (outer.start() + outer.len()) as usize
+        };
+        let (start, end) = (declared.start() as usize, (declared.start() + declared.len()) as usize);
+        if end > offset || self.iterated.contains(&declared) {
+            return false;
+        }
+        let innermost = |all: &[Span]| {
+            let mut best: Option<Span> = None;
+            for it in all {
+                if holds(it, start, end) && best.is_none_or(|best| it.len() < best.len()) {
+                    best = Some(*it);
+                }
+            }
+            best
+        };
+        let scope = innermost(&self.spans);
+        if scope.is_some_and(|it| !holds(&it, offset, offset)) {
+            return false;
+        }
+        // A closure or a block in a `let` has names of its own.
+        match innermost(&self.lets) {
+            Some(it) if scope.is_none_or(|scope| it.len() < scope.len()) => {
+                (it.start() + it.len()) as usize <= offset
+            }
+            _ => true,
+        }
+    }
+}

@@ -1,0 +1,91 @@
+//! What macros write, as text for a reader.
+
+use crate::bodies::{self, Body, holds};
+use crate::cursor::tokens;
+use crate::meaning::part;
+use base::{SourceFile, Span};
+use driver::{Module, Session};
+use resolve::Expansion;
+use syntax::{Input, TokenKind};
+
+/// The name of the macro called at an offset, and all that the call became. Of calls inside each other
+/// it is the outermost, since the compiler keeps no other.
+pub fn at(session: &Session, module: &Module, offset: u32) -> Option<(String, String)> {
+    let (text, here) = (module.source().as_str(), Span::new(offset, 0));
+    let mut written = None;
+    for it in session.expansions() {
+        if it.parent == module.id()
+            && let Some((call, inner)) = call_at(it, here)
+        {
+            written = Some((call, inner));
+        }
+    }
+    if written.is_none() {
+        for place in &bodies::places(session, module) {
+            if !place.is_made
+                && holds(place.span, here)
+                && let Some(body) = Body::of(session, place)
+                && let Some(it) = &body.types.expansion
+                && let Some(found) = call_at(it, here)
+            {
+                written = Some(found);
+            }
+        }
+    }
+    let (call, inner) = written?;
+    let called = part(text, call)?;
+    let name = tokens(called).into_iter().take_while(|it| it.kind != TokenKind::Bang).last()?;
+    Some((String::from(&called[name.start..name.end]), inner))
+}
+
+fn call_at(it: &Expansion, here: Span) -> Option<(Span, String)> {
+    for &(call, start, end) in it.origins.calls() {
+        let call = Span::new(it.span.start() + call.start(), call.len());
+        if holds(call, here) && call.len() > 0 {
+            let (mut spaced, mut position) = (String::new(), 0);
+            let mut pieces = it.file.file().input().pieces();
+            while let Some((piece, _)) = pieces.next() {
+                if position >= start as usize && position < end as usize {
+                    spaced.push_str(piece);
+                    spaced.push(' ');
+                }
+                position += piece.len();
+            }
+            return Some((call, tidied(&spaced)));
+        }
+    }
+    None
+}
+
+/// Items that a macro made, which are tokens with no layout.
+pub fn laid_out(input: Input<'_>) -> String {
+    let mut spaced = String::new();
+    let mut pieces = input.pieces();
+    while let Some((piece, _)) = pieces.next() {
+        spaced.push_str(piece);
+        spaced.push(' ');
+    }
+    tidied(&spaced)
+}
+
+/// The text may be items, or an expression, which only the body of a function can hold.
+fn tidied(spaced: &str) -> String {
+    if let Some(text) = formatted(String::from(spaced)) {
+        return text;
+    }
+    let Some(text) = formatted(format!("fn f() {{ {spaced} }}")) else {
+        return String::from(spaced);
+    };
+    let mut lines = Vec::new();
+    for line in text.lines().skip(1) {
+        lines.push(line.strip_prefix("    ").unwrap_or(line));
+    }
+    lines.pop();
+    lines.join("\n")
+}
+
+fn formatted(text: String) -> Option<String> {
+    let source = SourceFile::new(text).ok()?;
+    let output = format::format(&source).ok()?;
+    Some(String::from(output.as_str().trim_end()))
+}

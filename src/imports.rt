@@ -1,0 +1,77 @@
+//! Adding a `use` to a file.
+
+use crate::meaning::part;
+use crate::structure::line_start;
+use syntax::{File, Item, ItemKind, List};
+
+/// Where to add an import that the code at an offset needs, and the text to put there. The imports stay in
+/// order if they were.
+pub fn addition(text: &str, offset: usize, path: &str) -> (usize, String) {
+    let file = syntax::parse_file(text);
+    let items = around(&file, offset);
+    let mut last = None;
+    for index in 0..items.len() {
+        let item = items.element(index);
+        let ItemKind::Use(import) = item.kind() else {
+            // The first run of imports counts.
+            if last.is_some() {
+                break;
+            }
+            continue;
+        };
+        let start = item.span().start() as usize;
+        let written = part(text, import.span()).unwrap_or("");
+        if path < written {
+            let line = line_start(text, start);
+            return (line, format!("{}use {path};\n", &text[line..start]));
+        }
+        last = Some(item);
+    }
+    if let Some(item) = last {
+        let start = item.span().start() as usize;
+        let end = start + item.span().len() as usize;
+        let indent = &text[line_start(text, start)..start];
+        return (end, format!("\n{indent}use {path};"));
+    }
+    if items.len() == 0 {
+        return (text.len(), format!("use {path};\n"));
+    }
+    // An item's own comments and attributes come before it.
+    let start = first_line(text, items.element(0).span().start() as usize);
+    let rest = &text[start..];
+    let indent = &rest[..rest.len() - rest.trim_start_matches(' ').len()];
+    (start, format!("{indent}use {path};\n\n"))
+}
+
+/// The items of the innermost module that is written around the offset.
+fn around<'a>(file: &'a File<'_>, offset: usize) -> List<'a, Item<'a>> {
+    let mut items = file.items();
+    'inner: loop {
+        for index in 0..items.len() {
+            let item = items.element(index);
+            let start = item.span().start() as usize;
+            if let ItemKind::Module { items: Some(inner), .. } = item.kind()
+                && start < offset
+                && offset < start + item.span().len() as usize
+            {
+                items = inner;
+                continue 'inner;
+            }
+        }
+        return items;
+    }
+}
+
+/// The first of the lines right above an item that belong to it.
+fn first_line(text: &str, start: usize) -> usize {
+    let mut top = line_start(text, start);
+    while top > 0 {
+        let above = line_start(text, top - 1);
+        let line = text[above..top].trim_start();
+        if !(line.starts_with("///") || line.starts_with("#[")) {
+            break;
+        }
+        top = above;
+    }
+    top
+}

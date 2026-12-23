@@ -1,0 +1,106 @@
+{
+  "name": "maraca",
+  "displayName": "Maraca",
+  "description": "An unofficial language server for Rattle",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "license": "Apache-2.0",
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages"],
+  "extensionKind": ["workspace"],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "languages": [
+      {
+        "id": "rattle",
+        "aliases": ["Rattle"],
+        "extensions": [".rt"],
+        "configuration": "./rattle-language.json"
+      },
+      {
+        "id": "antt",
+        "aliases": ["AnTT"],
+        "extensions": [".antt"],
+        "configuration": "./antt-language.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rattle",
+        "scopeName": "source.rattle",
+        "path": "./rattle.tmLanguage.json",
+        "embeddedLanguages": { "meta.embedded.antt": "antt" }
+      },
+      {
+        "language": "antt",
+        "scopeName": "source.antt",
+        "path": "./antt.tmLanguage.json"
+      }
+    ],
+    "semanticTokenTypes": [
+      { "id": "const", "superType": "variable", "description": "A constant" },
+      { "id": "static", "superType": "variable", "description": "A static" },
+      { "id": "typeAlias", "superType": "type", "description": "A type alias" }
+    ],
+    "semanticTokenModifiers": [
+      { "id": "mutable", "description": "A variable that can change" }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "rattle",
+        "scopes": {
+          "enum": ["entity.name.type.enum.rust"],
+          "function": ["entity.name.function.rust"],
+          "interface": ["entity.name.type.trait.rust"],
+          "method": ["entity.name.function.rust"],
+          "struct": ["entity.name.type.struct.rust"],
+          "typeAlias": ["entity.name.type.declaration.rust"],
+          "variable": ["variable.other.rust"],
+          "*.mutable": ["markup.underline"]
+        }
+      }
+    ],
+    "commands": [
+      { "command": "maraca.restart", "title": "Restart servers", "category": "Maraca" },
+      { "command": "maraca.expandMacro", "title": "Expand macro at the cursor", "category": "Maraca" },
+      { "command": "maraca.checkProofs", "title": "Check this crate's proofs", "category": "Maraca" },
+      { "command": "maraca.showProofs", "title": "Show the log of the proofs", "category": "Maraca" }
+    ],
+    "menus": {
+      "commandPalette": [{ "command": "maraca.expandMacro", "when": "editorLangId == rattle" }]
+    },
+    "taskDefinitions": [
+      { "type": "rattle", "required": ["title"], "properties": { "title": { "type": "string" } } }
+    ],
+    "configuration": {
+      "title": "Maraca",
+      "properties": {
+        "maraca.folder": {
+          "type": "string",
+          "default": "@FOLDER@",
+          "scope": "machine",
+          "description": "The folder of Rattle's checkout that has library/ in it."
+        },
+        "maraca.proofs.onSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether to check a crate's proofs when one of its files is saved."
+        },
+        "maraca.antt.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether to run `antt lsp` for .antt files."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[rattle]": { "editor.defaultFormatter": "local.maraca" },
+      "[antt]": { "editor.defaultFormatter": "local.maraca", "editor.tabSize": 2 }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  }
+}

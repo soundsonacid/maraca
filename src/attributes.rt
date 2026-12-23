@@ -1,0 +1,64 @@
+//! What the editor says about `#[..]`.
+
+use crate::meaning::part;
+use crate::structure;
+use base::Span;
+
+pub struct Attribute {
+    pub name: &'static str,
+    /// With a place for its arguments, if it takes any.
+    pub snippet: &'static str,
+    pub docs: &'static str,
+}
+
+/// The name of the attribute at an offset, and what it says.
+pub fn at(text: &str, offset: usize) -> Option<(Span, &'static str)> {
+    let word = structure::word_at(text, offset)?;
+    let before = &text[..word.start() as usize];
+    if !before.ends_with("#[") && !before.ends_with("#![") {
+        return None;
+    }
+    let name = part(text, word)?;
+    let found = ATTRIBUTES.iter().find(|it| it.name == name)?;
+    Some((word, found.docs))
+}
+
+const fn plain(name: &'static str, docs: &'static str) -> Attribute {
+    Attribute { name, snippet: name, docs }
+}
+
+pub const ATTRIBUTES: [Attribute; 23] = [
+    plain("allow", "Accepted, as in Rust."),
+    plain("cfg", "Keeps the item only if the condition holds."),
+    plain("cold", "The function is rarely called."),
+    plain("default", "The variant that `Default` gives."),
+    Attribute { name: "derive", snippet: "derive($0)", docs: "Makes impls of these traits." },
+    Attribute {
+        name: "derive_where",
+        snippet: "derive_where($0)",
+        docs: "Like `derive`, but asks nothing of the type's parameters.",
+    },
+    Attribute { name: "dialect", snippet: "dialect(${0:Rust})", docs: "`Rust` drops values as Rust does." },
+    plain("global_allocator", "The static that allocates memory for the program."),
+    plain("ignore", "The test runs only if it is asked for."),
+    plain("inline", "A hint to inline the function. It also takes `always` and `never`."),
+    plain("macro_export", "Puts the macro at the crate's root, for other crates too."),
+    plain("macro_use", "Brings the module's macros into the code after it."),
+    plain("must_use", "Accepted, but nothing reads it yet."),
+    plain("never_panics", "The function doesn't panic."),
+    plain("non_exhaustive", "Other crates can't rely on the type having no more fields or variants."),
+    plain("partial", "The function may panic or run forever, even in a crate that is `#![total]`."),
+    Attribute { name: "repr", snippet: "repr($0)", docs: "How the type is laid out, such as `C` or `u8`." },
+    plain("should_panic", "The test passes only if it panics."),
+    plain("test", "`rattle build --tests` makes a program that runs it."),
+    plain(
+        "total",
+        "The function doesn't panic, and it ends. A system call may block, so total code does no IO.",
+    ),
+    plain("track_caller", "Accepted on functions, as in Rust."),
+    plain("unconfined", "The function may exit and do any IO, such as `println!`."),
+    plain("thread_local", "Each thread has its own."),
+];
+
+pub const DERIVES: [&str; 10] =
+    ["Clone", "Copy", "Debug", "Default", "Drop", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd"];

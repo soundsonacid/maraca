@@ -1,0 +1,98 @@
+//! `Run` above a program's `main`, and `Run Test` above each test, each module of tests and their file.
+
+use crate::bodies::{self, holds};
+use crate::crates::Crates;
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use crate::structure;
+use base::Span;
+use syntax::{Item, ItemKind, List};
+
+pub fn of_file(
+    crates: &Crates,
+    position: usize,
+    module: usize,
+    text: &str,
+    _: (usize, usize),
+    lines: &Lines<'_>,
+) -> Json {
+    let session = &crates.all[position].session;
+    let own = &session.modules()[module];
+    let mut lenses = Lenses { plan: crates.plan(position), text, lines, all: Vec::new() };
+    let main = format!("{}::main", session.definitions().krate());
+    let mut tests: Vec<(Span, String)> = Vec::new();
+    for place in &bodies::places(session, own) {
+        let item = place.item.item();
+        let Some(known) = session.items().find(place.id) else {
+            continue;
+        };
+        if place.is_made || !matches!(item.kind(), ItemKind::Function(_)) {
+            continue;
+        }
+        let name = String::from(known.path().uncounted());
+        if has_attribute(item, "test") {
+            lenses.add(place.span, "▶ Run Test", "test", &name);
+            tests.push((place.span, name));
+        } else if module == 0 && name == main {
+            lenses.add(place.span, "▶ Run", "run", "");
+        }
+    }
+
+    let mut modules = vec![Span::new(0, text.len() as u32)];
+    add_modules(own.file().file().items(), &mut modules);
+    for (index, outer) in modules.iter().enumerate() {
+        if let Some((test, name)) = tests.iter().find(|it| holds(*outer, it.0)) {
+            // Each comes after those that it is in.
+            let inner = modules[index + 1..].iter().filter(|it| holds(**it, *test)).count();
+            let mut path = name.as_str();
+            for _ in 0..inner + 1 {
+                path = path.rsplit_once("::").map_or("", |it| it.0);
+            }
+            let path = if index == 0 && module == 0 { "" } else { path };
+            let at = if index == 0 { Span::new(0, 0) } else { *outer };
+            lenses.add(at, "▶ Run Tests", "test", path);
+        }
+    }
+    Json::List(lenses.all)
+}
+
+fn has_attribute(item: Item<'_>, name: &str) -> bool {
+    let all = item.attributes();
+    (0..all.len()).any(|it| all.element(it).name().as_str() == name)
+}
+
+fn add_modules(items: List<'_, Item<'_>>, all: &mut Vec<Span>) {
+    for index in 0..items.len() {
+        let item = items.element(index);
+        if let ItemKind::Module { items: Some(inner), .. } = item.kind() {
+            all.push(item.span());
+            add_modules(inner, all);
+        }
+    }
+}
+
+struct Lenses<'a> {
+    plan: Json,
+    text: &'a str,
+    lines: &'a Lines<'a>,
+    all: Vec<Json>,
+}
+
+impl Lenses<'_> {
+    fn add(&mut self, item: Span, title: &str, kind: &str, name: &str) {
+        let start = item.start() as usize;
+        // Above the item itself, after its comments.
+        let start = if start == 0 { 0 } else { structure::docs(self.text, start).1 };
+        let asked = object(vec![
+            ("kind", Json::text(kind)),
+            ("name", Json::text(name)),
+            ("crates", self.plan.clone()),
+        ]);
+        let command = object(vec![
+            ("title", Json::text(title)),
+            ("command", Json::text("maraca.launch")),
+            ("arguments", Json::List(vec![asked])),
+        ]);
+        self.all.push(object(vec![("range", self.lines.range(start, start)), ("command", command)]));
+    }
+}

@@ -1,0 +1,3 @@
+[submodule "rattle"]
+	path = rattle
+	url = https://github.com/anthropics/rattle.git

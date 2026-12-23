@@ -1,0 +1,232 @@
+//! Every place that names something, in the loaded crates.
+
+use crate::crates::{Crate, Crates};
+use crate::cursor::{Token, tokens};
+use crate::meaning::{Meaning, Reader, part};
+use crate::overlay::Overlay;
+use crate::source;
+use base::{ItemId, Span};
+use std::collections::HashSet;
+use syntax::{AnyNode, Form, TokenKind};
+use types::{Head, ItemKind};
+
+pub struct Reference {
+    pub path: String,
+    pub word: Span,
+    /// Whether it names a field and a variable at once, as in `Stock { count }`.
+    pub is_shorthand: bool,
+    pub is_declaration: bool,
+}
+
+/// `path` is the file where the meaning was found, which is the only one for a variable. If `is_alone`, no
+/// other is searched.
+pub fn all(crates: &Crates, files: &Overlay, path: &str, meaning: &Meaning, is_alone: bool) -> Vec<Reference> {
+    let mut found = Vec::new();
+    let Some(name) = name_of(crates, files, path, meaning) else {
+        return found;
+    };
+    let wanted = family(crates, meaning);
+    let declared = declarations(crates, path, &wanted);
+    let is_local = is_alone || matches!(meaning, Meaning::Variable { .. } | Meaning::Generic { .. });
+    for krate in &crates.all {
+        for (index, module) in krate.session.modules().iter().enumerate() {
+            if is_local && module.path() != path {
+                continue;
+            }
+            // A file that is open may be newer than the session's.
+            let text = files.text(module.path()).unwrap_or(module.source().as_str());
+            if text.contains(name.as_str()) {
+                in_file(krate, index, text, &name, &wanted, &declared, &mut found);
+            }
+        }
+    }
+    found
+}
+
+/// What something is called where it is declared.
+pub fn name_of(crates: &Crates, files: &Overlay, path: &str, meaning: &Meaning) -> Option<String> {
+    match meaning {
+        Meaning::Variable { at, .. } | Meaning::Generic { at, .. } => {
+            Some(String::from(part(files.text(path)?, *at)?))
+        }
+        Meaning::Primitive(_) => None,
+        Meaning::Field { name, .. } => Some(name.clone()),
+        Meaning::Item(_) | Meaning::Variant { .. } => {
+            let it = source::of(crates, meaning)?;
+            match part(it.text, it.name) {
+                Some(name) if !name.is_empty() => Some(String::from(name)),
+                // A module's file has no name in it.
+                _ => Some(String::from(it.header.strip_prefix("mod ")?)),
+            }
+        }
+    }
+}
+
+/// The meaning, and for a trait's member the same member of the trait and of every impl.
+fn family(crates: &Crates, meaning: &Meaning) -> Vec<Meaning> {
+    let mut all = vec![meaning.clone()];
+    let Meaning::Item(id) = meaning else {
+        return all;
+    };
+    for krate in &crates.all {
+        let items = krate.session.items();
+        let Some(item) = items.find(*id) else {
+            continue;
+        };
+        let ItemKind::Function(function) = item.kind() else {
+            return all;
+        };
+        let of_impl = |id: ItemId| {
+            let item = items.find(id)?;
+            let ItemKind::Impl(it) = item.kind() else {
+                return None;
+            };
+            match item.own_table().head_at(it.implements()?) {
+                Head::Bound { trait_id, .. } => Some(trait_id),
+                _ => None,
+            }
+        };
+        let trait_id = match function.owner() {
+            types::Owner::Impl(owner) => of_impl(owner),
+            other => other.enclosing_trait(),
+        };
+        let Some(trait_id) = trait_id else {
+            return all;
+        };
+        let mut members = Vec::new();
+        if let Some(ItemKind::Trait(it)) = items.find(trait_id).map(|it| it.kind()) {
+            members.extend_from_slice(it.methods());
+            members.extend_from_slice(it.constants());
+            members.extend_from_slice(it.final_methods());
+        }
+        for other in items.added() {
+            if let ItemKind::Impl(it) = other.kind()
+                && of_impl(other.id()) == Some(trait_id)
+            {
+                members.extend_from_slice(it.members());
+            }
+        }
+        for member in members {
+            let it = Meaning::Item(member);
+            if items.find(member).is_some_and(|it| it.name() == item.name()) && !all.contains(&it) {
+                all.push(it);
+            }
+        }
+    }
+    all
+}
+
+fn declarations(crates: &Crates, path: &str, wanted: &[Meaning]) -> Vec<(String, Span)> {
+    let mut all = Vec::new();
+    for meaning in wanted {
+        match meaning {
+            Meaning::Variable { at, .. } | Meaning::Generic { at, .. } => all.push((String::from(path), *at)),
+            _ => {
+                if let Some(it) = source::of(crates, meaning) {
+                    all.push((String::from(it.path), it.name));
+                }
+            }
+        }
+    }
+    all
+}
+
+fn in_file(
+    krate: &Crate,
+    module: usize,
+    text: &str,
+    name: &str,
+    wanted: &[Meaning],
+    declared: &[(String, Span)],
+    found: &mut Vec<Reference>,
+) {
+    let mut reader = Reader::new(krate, module, text);
+    let mut shorthands: Option<HashSet<usize>> = None;
+    for (word, is_capture) in words(text, name) {
+        let shorthands = shorthands.get_or_insert_with(|| shorthands_in(text));
+        let is_shorthand = shorthands.contains(&(word.start() as usize));
+        let mut is_wanted = reader.meaning_of(word, is_capture).is_some_and(|it| wanted.contains(&it));
+        if !is_wanted && is_shorthand {
+            is_wanted = reader.field_of(word).is_some_and(|it| wanted.contains(&it));
+        }
+        if is_wanted {
+            let path = reader.module.path();
+            found.push(Reference {
+                path: String::from(path),
+                word,
+                is_shorthand,
+                is_declaration: declared.iter().any(|it| it.0.as_str() == path && it.1 == word),
+            });
+        }
+    }
+}
+
+/// Where a name is in a text, and whether that is in a string's braces.
+fn words(text: &str, name: &str) -> Vec<(Span, bool)> {
+    let mut all = Vec::new();
+    for Token { kind, start, end } in tokens(text) {
+        let written = &text[start..end];
+        if kind == TokenKind::Quoted {
+            let mut at = 0;
+            while let Some(next) = written[at..].find(name) {
+                let from = start + at + next;
+                if let Some(word) = crate::structure::capture_in(text, (start, end), from)
+                    && word.len() as usize == name.len()
+                    && word.start() as usize == from
+                {
+                    all.push((word, true));
+                }
+                at += next + name.len();
+            }
+        } else if written == name {
+            all.push((Span::new(start as u32, (end - start) as u32), false));
+        }
+    }
+    all
+}
+
+/// Where a struct literal or pattern has a field's name with nothing after it.
+fn shorthands_in(text: &str) -> HashSet<usize> {
+    let mut all = HashSet::new();
+    let file = syntax::parse_file(text);
+    add_shorthands(file.root(), text, 0, &mut all);
+    all
+}
+
+fn add_shorthands(root: AnyNode<'_>, text: &str, origin: usize, all: &mut HashSet<usize>) {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if let Some(body) = node.function_body() {
+            if let Ok(tree) = syntax::parse_body(body.as_str()) {
+                add_shorthands(tree.root(), body.as_str(), origin + body.span().start() as usize, all);
+            }
+            continue;
+        }
+        let children = node.children();
+        match node.form() {
+            Form::ItemStatement => {
+                let start = node.span().start() as usize;
+                let own = &text[start..start + node.span().len() as usize];
+                add_shorthands(syntax::parse_file(own).root(), own, origin + start, all);
+                continue;
+            }
+            Form::StructLiteral | Form::StructPattern => {
+                let fields = children.element(1).children();
+                for index in 0..fields.len() {
+                    let field = fields.element(index);
+                    if !matches!(field.form(), Form::FieldValue | Form::FieldPattern) {
+                        // `ref` and `mut` may be before the name.
+                        let end = (field.span().start() + field.span().len()) as usize;
+                        let written = &text[field.span().start() as usize..end];
+                        let start = written.rfind(|it: char| !(it.is_alphanumeric() || it == '_'));
+                        all.insert(origin + field.span().start() as usize + start.map_or(0, |it| it + 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for index in 0..children.len() {
+            pending.push(children.element(index));
+        }
+    }
+}

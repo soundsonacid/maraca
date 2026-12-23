@@ -1,0 +1,539 @@
+diff --git a/compiler/driver/src/inspect.rt b/compiler/driver/src/inspect.rt
+index eae058357..8c2455d35 100644
+--- a/compiler/driver/src/inspect.rt
++++ b/compiler/driver/src/inspect.rt
+@@ -6,9 +6,11 @@
+ use crate::batch::{Batch, Member};
+ use crate::error::Failure;
+ use crate::evaluate::Loaded;
++use crate::known::Known;
+ use crate::outputs::{Errors, errors_of};
+ use crate::scope::Scope;
+ use crate::scope::reals::with_made_items;
++use crate::scratch::Types;
+ use crate::{Session, macros, passes};
+ use base::ItemId;
+ use codegen::Unit;
+@@ -17,10 +19,20 @@ use mir::PackedDeclaration;
+ use resolve::{Definitions, Expansion};
+ use std::sync::Arc;
+ use syntax::KeptItem;
+-use types::{Initializer, Items, Owner, Tested};
++use traits::{Implements, Solver};
++use typeck::Tree;
++use types::{Head, Inference, Initializer, Items, Owner, Tested, Ty};
+ 
+ type Typed = Option<(Elaborated, Option<Expansion>)>;
+ 
++/// See [`Session::types_in`]. If there is an expansion, the tree's spans are in its file.
++#[derive(Drop)]
++pub struct BodyTypes {
++    pub inference: Inference,
++    pub tree: Tree,
++    pub expansion: Option<Expansion>,
++}
++
+ impl Session {
+     pub fn items(&self) -> &Items {
+         self.passes.scope.definitions.items()
+@@ -75,6 +87,80 @@ impl Session {
+         .map_err(|failure| errors_of(self, failure))
+     }
+ 
++    /// The types in an item's body, for a reader of the source. The body may have errors, unlike in
++    /// [`Session::try_typed_bodies`]. The crate has to have resolved.
++    pub fn types_in(&self, id: ItemId) -> Option<BodyTypes> {
++        let (batch, own) = self.member(id)?;
++        let member = &Member::new(id, own.source, own.written.clone());
++        let scope = &self.passes.scope;
++        let known = Known::find(scope, id).ok()?;
++
++        let mut scratch = self.passes.scratches.take();
++        let mut expansion = None;
++        let mut outcome = passes::types_in_body(known, &mut scratch, member);
++        if matches!(&outcome, Err(failure) if failure.is_unexpanded())
++            && let Ok((expanded, origins)) = macros::expand_body(
++                scope,
++                member,
++                &mut syntax::Scratch::new(),
++                &mut None,
++            )
++        {
++            outcome = passes::types_in_body(known, &mut scratch, &expanded);
++            expansion = Some(Expansion {
++                id,
++                file: expanded.file().clone(),
++                parent: batch.module,
++                span: member.span,
++                origins,
++            });
++        }
++        self.passes.scratches.give_back(scratch);
++
++        let Types { inference, tree } = Box::into_inner(outcome.ok()??);
++        Some(BodyTypes {
++            inference,
++            tree,
++            expansion,
++        })
++    }
++
++    /// The impls of no trait, and the traits, whose methods a value of this type has in an item. `types` is
++    /// that of the item's body.
++    pub fn owners_for(&self, place: ItemId, types: &mut Inference, ty: Ty) -> Vec<ItemId> {
++        let (scope, mut owners) = (&self.passes.scope, Vec::new());
++        let (items, definitions) = (self.items(), &scope.definitions);
++        let head = types.inner.head(ty);
++        for id in definitions.inherent_impls(head) {
++            if let Some(item) = items.find(id)
++                && let types::ItemKind::Impl(it) = item.kind()
++                && traits::may_match(item.own_table(), it.self_ty(), &types.inner, ty)
++            {
++                owners.push(id);
++            }
++        }
++        let Some(solver) = Solver::new(items, &scope.impls, types, place) else {
++            return owners;
++        };
++        // A bound brings its trait's methods without an import.
++        let all = if matches!(head, Head::Parameter(_) | Head::Part(_) | Head::Dyn) {
++            definitions.traits()
++        } else {
++            definitions.traits_in_scope(place)
++        };
++        for id in all {
++            if solver.proved().probe(&mut types.inner, id, ty) != Implements::No {
++                owners.push(id);
++            }
++        }
++        owners
++    }
++
++    /// What names mean. See [`Definitions::meanings`].
++    pub fn definitions(&self) -> &Definitions {
++        &self.passes.scope.definitions
++    }
++
+     fn typed_member(&self, batch: &Batch, member: &Member) -> Result<Typed, Failure> {
+         match self.check_again(member) {
+             Ok(Some(bodies)) => return Ok(Some((bodies, None))),
+diff --git a/compiler/driver/src/lib.rt b/compiler/driver/src/lib.rt
+index 4aeb788ef..28ebdf17e 100644
+--- a/compiler/driver/src/lib.rt
++++ b/compiler/driver/src/lib.rt
+@@ -43,6 +43,7 @@ pub use bodies::{Edited, KeptBodies, add_crossings};
+ pub use codegen_interface::without_signatures;
+ pub use error::{Diagnostic, Error, LackingField, Rule, Stop};
+ pub use imports::Loaded;
++pub use inspect::BodyTypes;
+ pub use modules::{Change, LoadError, Module};
+ pub use query::Key;
+ pub use scratch::Scratches;
+diff --git a/compiler/driver/src/passes.rt b/compiler/driver/src/passes.rt
+index 538d16a8e..f3789fce0 100644
+--- a/compiler/driver/src/passes.rt
++++ b/compiler/driver/src/passes.rt
+@@ -31,7 +31,7 @@ use crate::error::{Error, Failure};
+ use crate::evaluate::Loaded;
+ use crate::known::Known;
+ use crate::scope::Scope;
+-use crate::scratch::Scratch;
++use crate::scratch::{Scratch, Types};
+ pub use arguments::Number;
+ use arguments::{Arguments, Progress};
+ use base::{ItemId, Span};
+@@ -61,6 +61,7 @@ pub use statics::is_simple;
+ use std::sync::Arc;
+ use syntax::ParsedFile;
+ use traits::{Solver, Trust};
++use typeck::Tree;
+ use types::{Implementation, Inference, Initializer, Item, ItemKind, Items, Origin, Owner, Tested};
+ use typing::check_text;
+ 
+@@ -139,6 +140,35 @@ fn lower_built_ins(scratch: &mut Scratch, tested: &mut Tested<'_>, id: ItemId, o
+     out.end_item(tested, &[], id, true, &mut scratch.lower);
+ }
+ 
++/// The types in a written body, even if some are wrong, so nothing may elaborate them. It fails if the
++/// body never got as far as having any.
++pub(crate) fn types_in_body(
++    known: Known<'_>,
++    scratch: &mut Scratch,
++    member: &Member,
++) -> Result<Option<Box<Types>>, Failure> {
++    let (scope, file, id) = (known.scope(), member.file(), known.item().id());
++    let Code::Written(text) = code_of(known, member) else {
++        return Ok(None);
++    };
++    let (tested, loaded) = (&mut Tested::new(scope.definitions.items()), &mut Loaded::new(scope));
++    let mut arguments = Arguments::new();
++    loop {
++        // Those of another body would otherwise be there if this one failed early.
++        scratch.inference = Inference::new();
++        scratch.typeck.swap_tree(&mut Tree::new());
++        match check_body(scope, scratch, file, id, text, &mut arguments, &mut None) {
++            Ok(Progress::Checked(solved)) => return Ok(Some(solved.into_types())),
++            Ok(Progress::Needs(needed)) => {
++                let task = Task::Number(file.clone(), needed.number);
++                arguments.add(needed, demands::run(scope, scratch, tested, loaded, task))?;
++            }
++            Err(failure) if scratch.typeck.tree().nodes().is_empty() => return Err(failure),
++            Err(_) => return Ok(Some(scratch.take_types())),
++        }
++    }
++}
++
+ /// Gives `None` for an item that has no body, written or derived.
+ pub fn typed_bodies(
+     known: Known<'_>,
+diff --git a/compiler/driver/src/passes/bodies.rt b/compiler/driver/src/passes/bodies.rt
+index fdb726337..b34f3b7cb 100644
+--- a/compiler/driver/src/passes/bodies.rt
++++ b/compiler/driver/src/passes/bodies.rt
+@@ -121,6 +121,12 @@ impl<'a> Solved<'a> {
+         }
+     }
+ 
++    /// In place of the second step.
++    pub(super) fn into_types(self) -> Box<Types> {
++        let Solved { types, .. } = self;
++        types
++    }
++
+     /// The second step.
+     pub(super) fn elaborate(
+         self,
+diff --git a/compiler/resolve/src/lib.rt b/compiler/resolve/src/lib.rt
+index 06b8515ea..8f6e3a473 100644
+--- a/compiler/resolve/src/lib.rt
++++ b/compiler/resolve/src/lib.rt
+@@ -48,6 +48,7 @@ pub use interface::{HiddenMarker, HiddenMarkers, Interface, MadeItems};
+ pub use macros::transcript::Transcript;
+ pub use macros::whereabouts::{Breaks, Surroundings, Whereabouts};
+ pub use macros::{Expansion, Rounds};
++pub use names::Listed;
+ pub use resolver::{
+     Bounded, Diagnostic, Loaded, Location, Resolved, Setup, resolve_crate, resolve_from,
+     resolve_round,
+diff --git a/compiler/resolve/src/names.rt b/compiler/resolve/src/names.rt
+index 8244fce73..12d5a82a0 100644
+--- a/compiler/resolve/src/names.rt
++++ b/compiler/resolve/src/names.rt
+@@ -9,6 +9,7 @@ mod crates;
+ mod globs;
+ pub(crate) mod imports;
+ mod index;
++mod listing;
+ mod lookup;
+ mod passage;
+ mod paths;
+@@ -27,6 +28,7 @@ pub(crate) use crates::ExternCrate;
+ use encoding::{Encode, compact};
+ use globs::GlobIndex;
+ use index::{Index, Place};
++pub use listing::Listed;
+ pub(crate) use lookup::{Found, dollar_crate};
+ pub(crate) use loose::is_loose_item;
+ pub(crate) use passage::Rivals;
+diff --git a/compiler/resolve/src/names/listing.rt b/compiler/resolve/src/names/listing.rt
+new file mode 100644
+index 000000000..bd4a243cd
+--- /dev/null
++++ b/compiler/resolve/src/names/listing.rt
+@@ -0,0 +1,166 @@
++// Copyright 2026 Anthropic PBC
++// SPDX-License-Identifier: Apache-2.0
++
++//! Every name that could stand somewhere, for an editor to offer. No pass of the compiler uses these.
++
++use super::{Names, Namespace, Target};
++use crate::Definitions;
++use base::ItemId;
++use std::collections::HashSet;
++use types::{Head, ItemKind, Visibility};
++
++/// A name, and what it stands for. A variant comes with its position in its enum.
++#[derive(Clone, Debug, Drop)]
++pub struct Listed {
++    /// With the path to it, if it has to be imported.
++    pub name: String,
++    pub id: ItemId,
++    pub variant: Option<u32>,
++    pub is_macro: bool,
++}
++
++impl Definitions {
++    /// Where the names in an item, or in a module, are looked up.
++    pub(super) fn module_of(&self, place: ItemId) -> ItemId {
++        self.home(place).map_or(place, |it| it.module)
++    }
++
++    /// A function's blocks that have items or imports. An editor takes them all to reach the whole function.
++    pub(super) fn blocks_in(&self, place: ItemId) -> Vec<ItemId> {
++        let (names, mut found) = (self.names(), Vec::new());
++        for number in 0..=names.blocks.len() {
++            let block = place.child(&format!("block-{number}"));
++            if names.is_block(block) {
++                found.push(block);
++            }
++        }
++        found
++    }
++
++    /// The members of a module or an enum that `place` can see.
++    pub fn members_of(&self, place: ItemId, parent: ItemId) -> Vec<Listed> {
++        let mut found = Vec::new();
++        self.names().list(self.module_of(place), parent, &mut HashSet::new(), &mut found);
++        found
++    }
++
++    /// The names that need no path in an item or a module. An inner one comes before one that it hides.
++    pub fn names_around(&self, place: ItemId) -> Vec<Listed> {
++        let (names, module) = (self.names(), self.module_of(place));
++        let (mut found, mut scope) = (Vec::new(), module);
++        for block in self.blocks_in(place) {
++            names.list(module, block, &mut HashSet::new(), &mut found);
++        }
++        loop {
++            names.list(module, scope, &mut HashSet::new(), &mut found);
++            match names.around_block(scope) {
++                Some(outer) => scope = outer,
++                None => break,
++            }
++        }
++        // An outer module's `macro_rules!` are seen too.
++        while let Some(outer) = names.parent(scope) {
++            let mut all = Vec::new();
++            names.list(module, outer, &mut HashSet::new(), &mut all);
++            for it in all {
++                if it.is_macro {
++                    found.push(it);
++                }
++            }
++            scope = outer;
++        }
++        for &prelude in names.std_preludes() {
++            names.list(module, prelude, &mut HashSet::new(), &mut found);
++        }
++        if let Some(prelude) = names.prelude() {
++            names.list(module, prelude, &mut HashSet::new(), &mut found);
++        }
++        for krate in &names.dependencies {
++            found.push(Listed {
++                name: String::from(krate.as_str()),
++                id: krate.id(),
++                variant: None,
++                is_macro: false,
++            });
++        }
++        found
++    }
++
++    /// The names that start like this and that an import could bring, by their shortest paths.
++    pub fn importable(&self, start: &str) -> Vec<Listed> {
++        let (names, start) = (self.names(), start.to_lowercase());
++        let (mut found, mut seen) = (Vec::new(), HashSet::new());
++        for (module, path) in names.visible_modules() {
++            let mut all = Vec::new();
++            names.list(names.root(), module, &mut HashSet::new(), &mut all);
++            for it in all {
++                if it.name.to_lowercase().starts_with(&start) && seen.insert((it.id, it.variant, it.is_macro)) {
++                    let name = format!("{path}::{}", it.name);
++                    found.push(Listed { name, ..it });
++                }
++            }
++        }
++        found
++    }
++
++    pub fn traits(&self) -> Vec<ItemId> {
++        let mut found = Vec::new();
++        for item in self.items().all() {
++            if matches!(item.kind(), ItemKind::Trait(_)) {
++                found.push(item.id());
++            }
++        }
++        found
++    }
++
++    /// The traits whose methods can be called in an item.
++    pub fn traits_in_scope(&self, place: ItemId) -> Vec<ItemId> {
++        let (module, mut found) = (self.module_of(place), self.traits());
++        found.retain(|it| self.is_trait_in_scope(module, *it));
++        found
++    }
++
++    /// The impls of no trait for types with this head.
++    pub fn inherent_impls(&self, head: Head) -> Vec<ItemId> {
++        self.impls(None, head).as_slice().to_vec()
++    }
++
++    pub fn can_see(&self, place: ItemId, visibility: Visibility) -> bool {
++        self.names().can_see(self.module_of(place), visibility)
++    }
++}
++
++impl Names {
++    /// Adds a module's or an enum's names, and those that its globs bring. `through` has the modules that
++    /// were listed on the way.
++    fn list(&self, module: ItemId, parent: ItemId, through: &mut HashSet<ItemId>, out: &mut Vec<Listed>) {
++        if !through.insert(parent) {
++            return;
++        }
++        let mut bindings = Vec::new();
++        for binding in self.added() {
++            if binding.parent == parent {
++                bindings.push(binding);
++            }
++        }
++        self.push_shared(parent, &mut bindings);
++        for it in bindings {
++            if it.name.as_str() != "_" && self.can_see(module, it.visibility) {
++                out.push(Listed {
++                    name: String::from(it.name.as_str()),
++                    id: it.target.id(),
++                    variant: match it.target {
++                        Target::Variant(_, position) => Some(position),
++                        _ => None,
++                    },
++                    is_macro: matches!(it.namespace, Namespace::Macros | Namespace::Rules),
++                });
++            }
++        }
++        for &(from, visibility) in self.globs_of(parent) {
++            if self.can_see(module, visibility) {
++                self.list(module, from, through, out);
++            }
++        }
++    }
++}
+diff --git a/compiler/resolve/src/names/paths.rt b/compiler/resolve/src/names/paths.rt
+index a9d1823c3..0b89d0575 100644
+--- a/compiler/resolve/src/names/paths.rt
++++ b/compiler/resolve/src/names/paths.rt
+@@ -3,7 +3,7 @@
+ 
+ //! Finds the paths by which a name could be imported, for a message.
+ 
+-use super::{Binding, NAMESPACES, Names, Target};
++use super::{Binding, IMPORTABLE, NAMESPACES, Names, Namespace, Target};
+ use crate::Definitions;
+ use base::ItemId;
+ use std::collections::HashSet;
+@@ -15,6 +15,27 @@ const SHOWN: usize = 3;
+ type Way = (ItemId, String);
+ 
+ impl Definitions {
++    /// What a path of plain names can mean where an item is, or in a module. A name may have a meaning as
++    /// a type, a value and a macro. A variant comes with its position in its enum.
++    pub fn meanings(&self, place: ItemId, path: &[&str]) -> Vec<(ItemId, Option<u32>)> {
++        let (names, mut found) = (self.names(), Vec::new());
++        let mut modules = self.blocks_in(place);
++        modules.push(self.module_of(place));
++        for namespace in IMPORTABLE {
++            let mut targets = modules.iter().filter_map(|it| names.target_of(*it, path, namespace));
++            if let Some(target) = targets.next() {
++                let position = match target {
++                    Target::Variant(_, position) => Some(position),
++                    _ => None,
++                };
++                if !found.contains(&(target.id(), position)) {
++                    found.push((target.id(), position));
++                }
++            }
++        }
++        found
++    }
++
+     /// The shortest paths to items of this name that all of the crate can see. A name in lower case gets
+     /// none, since it is most often a variable's.
+     pub fn paths_to(&self, name: &str) -> Vec<String> {
+@@ -36,6 +57,28 @@ impl Definitions {
+ }
+ 
+ impl Names {
++    fn target_of(&self, module: ItemId, path: &[&str], namespace: Namespace) -> Option<Target> {
++        let (last, outer) = path.split_last()?;
++        let mut parent = None;
++        for name in outer {
++            let target = match parent {
++                Some(parent) => self.next(module, parent, name, Namespace::Types),
++                None => self.first(module, name, Namespace::Types),
++            };
++            parent = Some(target.ok()?.id());
++        }
++        match parent {
++            Some(parent) => self.next(module, parent, last, namespace).ok(),
++            None => {
++                let found = self.first(module, last, namespace);
++                if namespace == Namespace::Macros {
++                    return self.with_rules(module, None, last, found).ok();
++                }
++                found.ok()
++            }
++        }
++    }
++
+     fn visible_member(&self, module: ItemId, name: &str) -> Option<Target> {
+         for namespace in NAMESPACES {
+             if let Ok(Some((target, visibility))) = self.member(module, name, namespace)
+@@ -48,7 +91,7 @@ impl Names {
+     }
+ 
+     /// Those with shorter paths come first.
+-    fn visible_modules(&self) -> Vec<Way> {
++    pub(super) fn visible_modules(&self) -> Vec<Way> {
+         let bindings = self.modules_and_macros(0);
+         let (mut ways, mut seen, mut level) = (Vec::new(), HashSet::new(), self.roots());
+         // `std::lang` is for the compiler, and not for imports.
+diff --git a/compiler/syntax/expand/src/splice.rt b/compiler/syntax/expand/src/splice.rt
+index b229f3fd0..d73b9ced7 100644
+--- a/compiler/syntax/expand/src/splice.rt
++++ b/compiler/syntax/expand/src/splice.rt
+@@ -112,6 +112,11 @@ impl Origins {
+         &self.macros
+     }
+ 
++    /// Each call in the item's own text, and where its expansion starts and ends.
++    pub fn calls(&self) -> &[(Span, u32, u32)] {
++        &self.calls
++    }
++
+     /// What each `$name` stands for, in the antt text that the macros wrote.
+     pub fn bindings(&self) -> &[Binding] {
+         &self.bindings
+diff --git a/compiler/typeck/src/tree.rt b/compiler/typeck/src/tree.rt
+index b90d2f23c..cd18cfc08 100644
+--- a/compiler/typeck/src/tree.rt
++++ b/compiler/typeck/src/tree.rt
+@@ -17,6 +17,13 @@ use types::{Initializer, Settings, Ty, Variance};
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Expr(pub(crate) u32);
+ 
++impl Expr {
++    /// In [`Tree::nodes`].
++    pub fn index(self) -> usize {
++        self.0 as usize
++    }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Pattern(pub(crate) u32);
+ 
+@@ -255,6 +262,16 @@ impl Tree {
+         &self.nodes
+     }
+ 
++    /// By [`Variable::index`].
++    pub fn declarations(&self) -> &[Declaration] {
++        &self.variables
++    }
++
++    /// Each pattern, with its type and its span.
++    pub fn patterns(&self) -> &[(PatternKind, Ty, Span)] {
++        &self.patterns
++    }
++
+     /// That of the first of these `exprs`.
+     pub fn first_span(&self, run: Run) -> Option<Span> {
+         let first = self.exprs.get(run.start as usize)?;

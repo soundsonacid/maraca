@@ -1,0 +1,210 @@
+//! Who calls a function, what it calls, and the names of a whole workspace.
+
+use crate::bodies::Body;
+use crate::crates::Crates;
+use crate::cursor::tokens;
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use crate::meaning::{Meaning, Reader, part};
+use crate::overlay::Overlay;
+use crate::references;
+use crate::source::{self, Source};
+use crate::structure;
+use crate::uri;
+use base::{ItemId, Span};
+use syntax::TokenKind;
+use typeck::{Callee, ExprKind};
+use types::ItemKind;
+
+const FUNCTION: i64 = 12;
+
+/// More would only slow the editor down.
+const MOST_SYMBOLS: usize = 200;
+
+/// A function as an item of the hierarchy, if the meaning is one.
+pub fn item(crates: &Crates, meaning: &Meaning, is_utf8: bool) -> Option<Json> {
+    let Meaning::Item(id) = meaning else {
+        return None;
+    };
+    let is_function = crates.all.iter().any(|it| {
+        matches!(it.session.items().find(*id).map(|it| it.kind()), Some(ItemKind::Function(_)))
+    });
+    if !is_function {
+        return None;
+    }
+    let it = source::of(crates, meaning)?;
+    Some(described(&it, *id, is_utf8))
+}
+
+fn described(it: &Source<'_>, id: ItemId, is_utf8: bool) -> Json {
+    let range = Lines::new(it.text, is_utf8).span(it.name);
+    object(vec![
+        ("name", Json::text(part(it.text, it.name).unwrap_or(""))),
+        ("kind", Json::Number(FUNCTION)),
+        ("detail", Json::Text(it.within.clone())),
+        ("uri", Json::Text(uri::of_path(it.path))),
+        ("range", range.clone()),
+        ("selectionRange", range),
+        ("data", Json::Text(format!("{}", id.to_bits()))),
+    ])
+}
+
+/// The function that an item of the hierarchy stands for.
+pub fn id_in(item: &Json) -> Option<ItemId> {
+    Some(ItemId::from_bits(item.get("data").as_str()?.parse::<u64>().ok()?))
+}
+
+pub fn incoming(crates: &Crates, files: &Overlay, id: ItemId, is_utf8: bool) -> Json {
+    // Each caller, with the places where it calls.
+    let mut callers: Vec<(ItemId, Vec<Span>)> = Vec::new();
+    for it in references::all(crates, files, "", &Meaning::Item(id), false) {
+        let Some((position, module)) = crates.module_of(&it.path) else {
+            continue;
+        };
+        if it.is_declaration {
+            continue;
+        }
+        let krate = &crates.all[position];
+        let text = files.text(&it.path).unwrap_or(krate.session.modules()[module].source().as_str());
+        let reader = Reader::new(krate, module, text);
+        let around = reader.around(it.word);
+        let Some(&index) = around.first() else {
+            continue;
+        };
+        let place = &reader.places[index];
+        if !matches!(place.item.item().kind(), syntax::ItemKind::Function(_)) {
+            continue;
+        }
+        match callers.iter().position(|other| other.0 == place.id) {
+            Some(index) => callers[index].1.push(it.word),
+            None => callers.push((place.id, vec![it.word])),
+        }
+    }
+    let mut all = Vec::new();
+    for (caller, words) in callers {
+        if let Some(it) = source::of(crates, &Meaning::Item(caller)) {
+            all.push(object(vec![
+                ("from", described(&it, caller, is_utf8)),
+                ("fromRanges", ranges(it.text, &words, is_utf8)),
+            ]));
+        }
+    }
+    Json::List(all)
+}
+
+pub fn outgoing(crates: &Crates, id: ItemId, is_utf8: bool) -> Json {
+    let mut all = Vec::new();
+    let Some(own) = source::of(crates, &Meaning::Item(id)) else {
+        return Json::List(all);
+    };
+    let Some((position, module)) = crates.module_of(own.path) else {
+        return Json::List(all);
+    };
+    let reader = Reader::new(&crates.all[position], module, own.text);
+    let mut called: Vec<(ItemId, Vec<Span>)> = Vec::new();
+    for place in &reader.places {
+        if place.id != id {
+            continue;
+        }
+        let Some(body) = Body::of(reader.session, place) else {
+            continue;
+        };
+        for (kind, _, span) in body.types.tree.nodes() {
+            let (ExprKind::Function(callee, _) | ExprKind::Call(Callee::Item(callee, _) | Callee::Dyn(callee, _), _)) =
+                kind
+            else {
+                continue;
+            };
+            // Operators call functions too, but have no name there.
+            let Some(name) = reader.session.items().find(*callee).map(|it| it.name()) else {
+                continue;
+            };
+            let span = body.placed(*span);
+            let Some(word) = part(own.text, span).and_then(|it| word_in(it, name)) else {
+                continue;
+            };
+            let word = Span::new(span.start() + word as u32, name.len() as u32);
+            match called.iter().position(|it| it.0 == *callee) {
+                Some(index) if called[index].1.contains(&word) => {}
+                Some(index) => called[index].1.push(word),
+                None => called.push((*callee, vec![word])),
+            }
+        }
+    }
+    for (callee, words) in called {
+        if let Some(it) = source::of(crates, &Meaning::Item(callee)) {
+            all.push(object(vec![
+                ("to", described(&it, callee, is_utf8)),
+                ("fromRanges", ranges(own.text, &words, is_utf8)),
+            ]));
+        }
+    }
+    Json::List(all)
+}
+
+/// Where a call has its function's name, which is the last one outside its arguments.
+fn word_in(call: &str, name: &str) -> Option<usize> {
+    let (mut depth, mut found) = (0usize, None);
+    for it in tokens(call) {
+        match it.kind {
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth == 0 && &call[it.start..it.end] == name => found = Some(it.start),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn ranges(text: &str, words: &[Span], is_utf8: bool) -> Json {
+    let lines = Lines::new(text, is_utf8);
+    Json::List(words.iter().map(|it| lines.span(*it)).collect())
+}
+
+/// The names that have the query's letters in this order. They are from the crates that have an open file.
+pub fn symbols(crates: &Crates, query: &str, is_utf8: bool) -> Json {
+    let query = query.to_lowercase();
+    let mut found = Vec::new();
+    for krate in &crates.all {
+        if !krate.is_shown() {
+            continue;
+        }
+        for module in krate.session.modules() {
+            let outline = structure::outline(module.source().as_str(), is_utf8);
+            add_symbols(&outline, structure::file_stem(module.path()), module.path(), &query, &mut found);
+        }
+    }
+    // The shortest are the closest.
+    found.sort_by_key(|it| it.0);
+    found.truncate(MOST_SYMBOLS);
+    Json::List(found.into_iter().map(|it| it.1).collect())
+}
+
+fn add_symbols(all: &Json, within: &str, path: &str, query: &str, found: &mut Vec<(usize, Json)>) {
+    for it in all.items() {
+        let name = it.get("name").as_str().unwrap_or("");
+        if has_in_order(&name.to_lowercase(), query) {
+            let location = object(vec![
+                ("uri", Json::Text(uri::of_path(path))),
+                ("range", it.get("selectionRange").clone()),
+            ]);
+            found.push((
+                name.len(),
+                object(vec![
+                    ("name", Json::text(name)),
+                    ("kind", it.get("kind").clone()),
+                    ("location", location),
+                    ("containerName", Json::text(within)),
+                ]),
+            ));
+        }
+        add_symbols(it.get("children"), name, path, query, found);
+    }
+}
+
+fn has_in_order(name: &str, query: &str) -> bool {
+    let mut letters = name.chars();
+    query.chars().all(|wanted| letters.any(|it| it == wanted))
+}

@@ -1,0 +1,278 @@
+//! JSON, as far as the protocol needs it. Every number that it reads is an integer.
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(i64),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn text(value: &str) -> Json {
+        Json::Text(String::from(value))
+    }
+
+    pub fn count(value: usize) -> Json {
+        Json::Number(value as i64)
+    }
+
+    /// `Null` if there is no such member.
+    pub fn get(&self, name: &str) -> &Json {
+        if let Json::Object(members) = self {
+            for member in members {
+                if member.0.as_str() == name {
+                    return &member.1;
+                }
+            }
+        }
+        &Json::Null
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        match self {
+            Json::Number(number) => usize::try_from(*number).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn items(&self) -> &[Json] {
+        match self {
+            Json::List(items) => items.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn members(&self) -> &[(String, Json)] {
+        match self {
+            Json::Object(members) => members.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn write(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(true) => out.push_str("true"),
+            Json::Bool(false) => out.push_str("false"),
+            Json::Number(number) => out.push_str(&number.to_string()),
+            Json::Text(text) => write_text(text.as_str(), out),
+            Json::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Json::Object(members) => {
+                out.push('{');
+                for (index, member) in members.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_text(member.0.as_str(), out);
+                    out.push(':');
+                    member.1.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+pub fn object(members: Vec<(&str, Json)>) -> Json {
+    let mut all = Vec::new();
+    for (name, value) in members {
+        all.push((String::from(name), value));
+    }
+    Json::Object(all)
+}
+
+fn write_text(text: &str, out: &mut String) {
+    out.push('"');
+    for it in text.chars() {
+        match it {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ if it < ' ' => out.push_str(&format!("\\u{:04x}", it as u32)),
+            _ => out.push(it),
+        }
+    }
+    out.push('"');
+}
+
+pub fn parse(text: &str) -> Option<Json> {
+    let mut parser = Parser { text, at: 0 };
+    let value = parser.value()?;
+    parser.skip_space();
+    if parser.at == text.len() { Some(value) } else { None }
+}
+
+struct Parser<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(b' ' | b'\n' | b'\r' | b'\t') = self.peek() {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_space();
+        let is_there = self.peek() == Some(byte);
+        if is_there {
+            self.at += 1;
+        }
+        is_there
+    }
+
+    fn word(&mut self, word: &str, value: Json) -> Option<Json> {
+        if !self.text.get(self.at..)?.starts_with(word) {
+            return None;
+        }
+        self.at += word.len();
+        Some(value)
+    }
+
+    fn value(&mut self) -> Option<Json> {
+        self.skip_space();
+        match self.peek()? {
+            b'n' => self.word("null", Json::Null),
+            b't' => self.word("true", Json::Bool(true)),
+            b'f' => self.word("false", Json::Bool(false)),
+            b'"' => Some(Json::Text(self.string()?)),
+            b'[' => self.list(),
+            b'{' => self.object(),
+            _ => self.number(),
+        }
+    }
+
+    fn list(&mut self) -> Option<Json> {
+        self.at += 1;
+        let mut items = Vec::new();
+        if self.eat(b']') {
+            return Some(Json::List(items));
+        }
+        loop {
+            items.push(self.value()?);
+            if self.eat(b']') {
+                return Some(Json::List(items));
+            }
+            if !self.eat(b',') {
+                return None;
+            }
+        }
+    }
+
+    fn object(&mut self) -> Option<Json> {
+        self.at += 1;
+        let mut members = Vec::new();
+        if self.eat(b'}') {
+            return Some(Json::Object(members));
+        }
+        loop {
+            self.skip_space();
+            let name = self.string()?;
+            if !self.eat(b':') {
+                return None;
+            }
+            members.push((name, self.value()?));
+            if self.eat(b'}') {
+                return Some(Json::Object(members));
+            }
+            if !self.eat(b',') {
+                return None;
+            }
+        }
+    }
+
+    /// A fraction or an exponent is passed over.
+    fn number(&mut self) -> Option<Json> {
+        let start = self.at;
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.at += 1;
+        }
+        let number = self.text.get(start..self.at)?.parse::<i64>().ok()?;
+        while let Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') = self.peek() {
+            self.at += 1;
+        }
+        Some(Json::Number(number))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.at += 1;
+        let mut value = String::new();
+        loop {
+            let start = self.at;
+            while !matches!(self.peek()?, b'"' | b'\\') {
+                self.at += 1;
+            }
+            value.push_str(self.text.get(start..self.at)?);
+            let end = self.peek()?;
+            self.at += 1;
+            if end == b'"' {
+                return Some(value);
+            }
+            let escape = self.peek()?;
+            self.at += 1;
+            value.push(match escape {
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'u' => self.escaped()?,
+                other => other as char,
+            });
+        }
+    }
+
+    /// Two escapes in a row may stand for one character.
+    fn escaped(&mut self) -> Option<char> {
+        let first = self.hex()?;
+        if first < 0xd800 || first > 0xdbff {
+            return Some(char::from_u32(first).unwrap_or('\u{fffd}'));
+        }
+        if !self.text.get(self.at..)?.starts_with("\\u") {
+            return Some('\u{fffd}');
+        }
+        self.at += 2;
+        let second = self.hex()?;
+        if second < 0xdc00 || second > 0xdfff {
+            return Some('\u{fffd}');
+        }
+        char::from_u32(0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00))
+    }
+
+    fn hex(&mut self) -> Option<u32> {
+        let digits = self.text.get(self.at..self.at + 4)?;
+        self.at += 4;
+        u32::from_str_radix(digits, 16).ok()
+    }
+}

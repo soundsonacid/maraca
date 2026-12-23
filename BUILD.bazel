@@ -1,0 +1,21 @@
+# Bazel never reads this. build.sh and the server itself do, for the crates that src/ uses.
+rattle_binary(
+    name = "maraca",
+    proved = False,
+    deps = [
+        "@rattle//compiler/backend/bodies:mir_library",
+        "@rattle//compiler/base",
+        "@rattle//compiler/cli",
+        "@rattle//compiler/driver",
+        "@rattle//compiler/driver/files",
+        "@rattle//compiler/engine",
+        "@rattle//compiler/limits",
+        "@rattle//compiler/pool",
+        "@rattle//compiler/resolve",
+        "@rattle//compiler/syntax",
+        "@rattle//compiler/typeck",
+        "@rattle//compiler/types",
+        "@rattle//library/std",
+        "@rattle//tools/format",
+    ],
+)

@@ -1,0 +1,106 @@
+//! The function whose arguments are being written.
+
+use crate::bodies::Body;
+use crate::completion::types_before;
+use crate::crates::Crates;
+use crate::cursor::Call;
+use crate::json::{Json, object};
+use crate::meaning::{Meaning, Reader, part};
+use crate::source;
+use crate::structure::{end_of_element, end_of_generic};
+use base::{ItemId, Span};
+use types::ItemKind;
+
+/// `text` is what the crate has now, in which the call parses.
+pub fn of_call(crates: &Crates, (position, module): (usize, usize), text: &str, call: &Call) -> Option<Json> {
+    let mut reader = Reader::new(&crates.all[position], module, text);
+    let word = Span::new(call.name.start as u32, (call.name.end - call.name.start) as u32);
+    let found = reader.at(call.name.start).map(|it| it.meaning);
+    let meaning = match found {
+        Some(it) => it,
+        // With a wrong number of arguments, the checker has no call.
+        None if call.is_method => Meaning::Item(method_of(&reader, text, word)?),
+        None => return None,
+    };
+    let name = part(text, word)?;
+    let (label, docs) = match &meaning {
+        Meaning::Variable { ty, .. } => (format!("{name}{}", ty.strip_prefix("impl Fn")?), String::new()),
+        Meaning::Item(id) => {
+            let docs = source::of(crates, &meaning).map_or(String::new(), |it| it.docs);
+            match source::signature(crates, *id) {
+                Some(shown) => (format!("fn {name}{}", shown.strip_prefix("fn")?), docs),
+                // A tuple struct.
+                None => (source::of(crates, &meaning)?.header, docs),
+            }
+        }
+        _ => {
+            let it = source::of(crates, &meaning)?;
+            (it.header, it.docs)
+        }
+    };
+
+    let mut parameters = Vec::new();
+    for (start, end) in parameters_in(&label)? {
+        let written = &label[start..end];
+        let is_receiver = parameters.is_empty() && written.split([':', ' ', '&']).any(|it| it == "self");
+        if is_receiver && call.is_method {
+            continue;
+        }
+        let units = |to: usize| Json::count(label[..to].chars().map(|it| it.len_utf16()).sum::<usize>());
+        parameters.push(object(vec![("label", Json::List(vec![units(start), units(end)]))]));
+    }
+    let mut signature = vec![("label", Json::Text(label.clone())), ("parameters", Json::List(parameters))];
+    if !docs.is_empty() {
+        let docs = object(vec![("kind", Json::text("markdown")), ("value", Json::Text(docs))]);
+        signature.push(("documentation", docs));
+    }
+    Some(object(vec![
+        ("signatures", Json::List(vec![object(signature)])),
+        ("activeSignature", Json::Number(0)),
+        ("activeParameter", Json::count(call.index)),
+    ]))
+}
+
+fn method_of(reader: &Reader<'_>, text: &str, word: Span) -> Option<ItemId> {
+    let index = *reader.around(word).first()?;
+    let mut body = Body::of(reader.session, &reader.places[index])?;
+    let before = text[..word.start() as usize].trim_end().strip_suffix('.')?.trim_end().len();
+    let (_, types) = types_before(&body, before as u32);
+    let items = reader.session.items();
+    for ty in types {
+        for owner in reader.session.owners_for(body.id, &mut body.types.inference, ty) {
+            let members = match items.find(owner)?.kind() {
+                ItemKind::Impl(it) => it.members(),
+                ItemKind::Trait(it) => it.methods(),
+                _ => continue,
+            };
+            for id in members {
+                if items.find(*id).is_some_and(|it| Some(it.name()) == part(text, word)) {
+                    return Some(*id);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Where each parameter is in a function's or a tuple's declaration.
+fn parameters_in(label: &str) -> Option<Vec<(usize, usize)>> {
+    let mut at = label.find(['<', '('])?;
+    if label[at..].starts_with('<') {
+        at = end_of_generic(label, at + 1);
+    }
+    at += label[at..].find('(')? + 1;
+    let mut all = Vec::new();
+    loop {
+        let end = end_of_element(label, at);
+        let start = end - label[at..end].trim_start().len();
+        if start < end {
+            all.push((start, end));
+        }
+        if !label[end..].starts_with(',') {
+            return Some(all);
+        }
+        at = end + 1;
+    }
+}

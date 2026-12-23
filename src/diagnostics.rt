@@ -1,0 +1,151 @@
+//! A crate's errors, as the editor shows them.
+
+use crate::crates::Crate;
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use crate::overlay::Overlay;
+use crate::uri;
+use base::{ItemId, Span};
+use driver::{Diagnostic, Module};
+use syntax::{Item, ItemKind, List};
+
+const ERROR: i64 = 1;
+
+/// Those of each file of the crate, which may be none.
+pub fn of_crate(it: &Crate, files: &Overlay, is_utf8: bool) -> Vec<(String, Json)> {
+    let mut all = Vec::new();
+    for module in it.session.modules() {
+        let text = module.source().as_str();
+        let lines = Lines::new(text, is_utf8);
+        let blanked = files.blanked(module.path());
+        let has_syntax_errors = it.syntax_errors.iter().any(|it| it.module() == module.id());
+
+        let mut found = Vec::new();
+        for body in &blanked {
+            let error = driver::Error::Syntax(body.error);
+            found.push(plain(
+                lines.span(widened(text, body.at)),
+                &cli::messages::error_about(&error, None),
+            ));
+        }
+        for error in &it.syntax_errors {
+            if error.module() == module.id() {
+                found.push(one(it, error, text, &lines, is_utf8));
+            }
+        }
+        // The last check that got this far saw another text of a file that no longer parses.
+        if !has_syntax_errors {
+            for error in &it.errors {
+                if error.module() == module.id()
+                    && !blanked.iter().any(|body| overlap(body.body, error.span()))
+                {
+                    found.push(one(it, error, text, &lines, is_utf8));
+                }
+            }
+        }
+        for (span, path) in declared(module.file().file().items(), module.folder()) {
+            if files.is_lost(&path) {
+                found.push(plain(lines.span(span), &format!("this module has no file, such as {path}")));
+            }
+        }
+        // A module that has no file has nowhere to show an error.
+        if !files.is_lost(module.path()) {
+            all.push((String::from(module.path()), Json::List(found)));
+        }
+    }
+
+    if let Some((path, message)) = &it.load_error {
+        let start = Lines::new("", is_utf8).range(0, 0);
+        all.retain(|it| it.0 != *path);
+        all.push((path.clone(), Json::List(vec![plain(start, message)])));
+    }
+    all
+}
+
+/// Each `mod name;`, with the file that it leads to if that ends in `.rt`.
+fn declared(items: List<'_, Item<'_>>, folder: &str) -> Vec<(Span, String)> {
+    let mut all = Vec::new();
+    for index in 0..items.len() {
+        if let ItemKind::Module { name, items } = items.element(index).kind() {
+            let place = format!("{folder}/{}", name.as_str());
+            match items {
+                Some(inner) => all.extend(declared(inner, &place)),
+                None => all.push((name.span(), format!("{place}.rt"))),
+            }
+        }
+    }
+    all
+}
+
+fn overlap(this: Span, that: Span) -> bool {
+    that.start() >= this.start() && that.start() < this.start() + this.len()
+}
+
+fn plain(range: Json, message: &str) -> Json {
+    object(vec![
+        ("range", range),
+        ("severity", Json::Number(ERROR)),
+        ("source", Json::text("rattle")),
+        ("message", Json::text(message)),
+    ])
+}
+
+fn one(it: &Crate, found: &Diagnostic, text: &str, lines: &Lines<'_>, is_utf8: bool) -> Json {
+    let mut message = cli::messages::error_about(found.error(), found.name());
+    if !found.imports().is_empty() {
+        message.push_str(&format!("\nyou may mean `{}`", found.imports().join("` or `")));
+    }
+    let mut json = plain(lines.span(widened(text, found.span())), &message);
+
+    let mut related = Vec::new();
+    let here = found.module();
+    if let Some(span) = found.error().borrow() {
+        related.extend(place(it, here, span, "the borrow is here", is_utf8));
+    }
+    if let Some(span) = found.error().earlier_move() {
+        related.extend(place(it, here, span, "the move is here", is_utf8));
+    }
+    if let Some(span) = found.error().lost()
+        && span.start() != found.span().start()
+    {
+        related.extend(place(it, here, span, "the value is here", is_utf8));
+    }
+    for &(module, span) in found.in_macros() {
+        related.extend(place(it, module, span, "in what this macro writes", is_utf8));
+    }
+    if !related.is_empty()
+        && let Json::Object(members) = &mut json
+    {
+        members.push((String::from("relatedInformation"), Json::List(related)));
+    }
+    json
+}
+
+fn place(it: &Crate, id: ItemId, span: Span, message: &str, is_utf8: bool) -> Option<Json> {
+    let module: &Module = it.session.modules().iter().find(|it| it.id() == id)?;
+    let lines = Lines::new(module.source().as_str(), is_utf8);
+    let location = object(vec![
+        ("uri", Json::Text(uri::of_path(module.path()))),
+        ("range", lines.span(span)),
+    ]);
+    Some(object(vec![("location", location), ("message", Json::text(message))]))
+}
+
+/// An empty span at an item's start stands for that item, so its first line after any attributes is marked.
+/// Elsewhere it stands for what comes next.
+fn widened(text: &str, span: Span) -> Span {
+    if span.len() > 0 {
+        return span;
+    }
+    let mut start = (span.start() as usize).min(text.len());
+    loop {
+        let rest = text.get(start..).unwrap_or("");
+        let line = rest.split('\n').next().unwrap_or("");
+        let is_before_item = line.trim_start().starts_with("#[") && line.trim_end().ends_with(']');
+        if !is_before_item || line.len() == rest.len() {
+            let blank = line.len() - line.trim_start().len();
+            return Span::new((start + blank) as u32, line.trim().len() as u32);
+        }
+        start += line.len() + 1;
+    }
+}

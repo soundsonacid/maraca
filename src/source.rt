@@ -1,0 +1,381 @@
+//! Where something is written, in whichever crate, and how its source declares it.
+
+use crate::bodies;
+use crate::crates::Crates;
+use crate::expand;
+use crate::meaning::{Meaning, part};
+use crate::structure;
+use base::{ItemId, Span};
+use driver::Session;
+use syntax::{FieldKind, Fields, Item, ItemKind, List, Parameter};
+use types::{Head, ItemKind as Known, Owner};
+
+/// A longer struct or enum is shown without what is in its braces.
+const MOST_LINES: usize = 24;
+
+/// What a hover shows and a definition leads to.
+pub struct Source<'a> {
+    pub path: &'a str,
+    pub text: &'a str,
+    pub name: Span,
+    /// What it is in, such as `std::vec`.
+    pub within: String,
+    /// The declaration, with no body.
+    pub header: String,
+    pub docs: String,
+}
+
+/// Gives `None` for a variable, and for what nobody wrote.
+pub fn of<'a>(crates: &'a Crates, meaning: &Meaning) -> Option<Source<'a>> {
+    match meaning {
+        Meaning::Variable { .. } | Meaning::Generic { .. } | Meaning::Primitive(_) => None,
+        Meaning::Item(id) => match of_module(crates, *id) {
+            Some(module) => Some(module),
+            None => of_item(crates, *id),
+        },
+        Meaning::Field { owner, variant, name } => {
+            let place = find(crates, *owner)?;
+            let fields = match (place.item.kind(), variant) {
+                (ItemKind::Struct(it), _) => it.fields(),
+                (ItemKind::Enum(it), Some(position)) => {
+                    it.variants().get(*position as usize)?.fields()
+                }
+                _ => return None,
+            };
+            let Fields::Named(list) = fields else {
+                return None;
+            };
+            for index in 0..list.len() {
+                if let FieldKind::Real { name: Some(it), ty, .. } = list.element(index).kind()
+                    && it.as_str() == name.as_str()
+                {
+                    let (name, ty) = (place.at(it.span()), place.at(ty.span()));
+                    let start = structure::line_start(place.text, name.start() as usize);
+                    return Some(place.source(name, start, (ty.start() + ty.len()) as usize, true));
+                }
+            }
+            None
+        }
+        Meaning::Variant { owner, position } => {
+            let place = find(crates, *owner)?;
+            let ItemKind::Enum(it) = place.item.kind() else {
+                return None;
+            };
+            let name = place.at(it.variants().get(*position as usize)?.name().span());
+            let start = structure::line_start(place.text, name.start() as usize);
+            let end = structure::end_of_element(place.text, name.start() as usize);
+            Some(place.source(name, start, end, true))
+        }
+    }
+}
+
+/// The names of a function's parameters. One whose pattern isn't a name is empty.
+pub fn parameters(crates: &Crates, id: ItemId) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(place) = find(crates, id) else {
+        return names;
+    };
+    let ItemKind::Function(it) = place.item.kind() else {
+        return names;
+    };
+    let list = it.parameters();
+    for index in 0..list.len() {
+        names.push(match list.element(index) {
+            Parameter::Pattern { pattern, .. } => {
+                let start = (pattern.span().start() - place.item.span().start()) as usize;
+                let end = start + pattern.span().len() as usize;
+                let written = place.item.written().as_str().get(start..end).unwrap_or("");
+                let name = written.strip_prefix("mut ").unwrap_or(written).trim();
+                let is_name = name.chars().all(|it| it.is_alphanumeric() || it == '_');
+                String::from(if is_name { name } else { "" })
+            }
+            Parameter::Receiver { .. } => String::from("self"),
+        });
+    }
+    names
+}
+
+/// A function's type on one line, such as `fn(&self, count: u32) -> bool`. Its bounds and clauses are left
+/// out. It is `None` for a constant, and for a function that a derive makes.
+pub fn signature(crates: &Crates, id: ItemId) -> Option<String> {
+    let place = find(crates, id)?;
+    let ItemKind::Function(it) = place.item.kind() else {
+        return None;
+    };
+    let (own, name) = (place.item.span().start(), it.name().span());
+    let written = place.item.written().as_str();
+    let start = (name.start() + name.len() - own) as usize;
+    let end = match it.result() {
+        Some(ty) => (ty.span().start() + ty.span().len() - own) as usize,
+        None => {
+            let after = if written[start..].starts_with('<') {
+                structure::end_of_generic(written, start + 1) + 1
+            } else {
+                start
+            };
+            let mut at = after + written[after..].find('(')? + 1;
+            loop {
+                at = structure::end_of_element(written, at);
+                if !written[at..].starts_with(',') {
+                    break at + 1;
+                }
+                at += 1;
+            }
+        }
+    };
+    let mut shown = String::from(written.get(start..end)?);
+    if place.is_made() {
+        shown = expand::laid_out(place.item.written());
+        let from = shown.find(&format!("fn {}", it.name().as_str()))? + 3 + it.name().as_str().len();
+        shown = String::from(shown[from..].split('{').next()?);
+    }
+    let mut words: Vec<&str> = shown.split_whitespace().collect();
+    let end = words.iter().position(|it| matches!(*it, "where" | "requires" | "ensures" | "spec"));
+    words.truncate(end.unwrap_or(words.len()));
+    Some(format!("fn{}", words.join(" ").replace("( ", "(").replace(", )", ")")))
+}
+
+/// The impls of a trait or for a type, or those of a trait's method.
+pub fn implementations<'a>(crates: &'a Crates, meaning: &Meaning) -> Vec<Source<'a>> {
+    let (mut found, mut ids) = (Vec::new(), Vec::new());
+    let (Meaning::Item(id) | Meaning::Variant { owner: id, .. }) = meaning else {
+        return found;
+    };
+    for krate in &crates.all {
+        let items = krate.session.items();
+        let Some(wanted) = items.find(*id) else {
+            continue;
+        };
+        for item in items.added() {
+            let Known::Impl(it) = item.kind() else {
+                continue;
+            };
+            let table = item.own_table();
+            let of_trait = match it.implements().map(|it| table.head_at(it)) {
+                Some(Head::Bound { trait_id, .. }) => Some(trait_id),
+                _ => None,
+            };
+            match wanted.kind() {
+                Known::Trait(_) if of_trait == Some(*id) => ids.push(item.id()),
+                Known::Type(_) if table.head_at(it.self_ty()) == Head::Named(*id) => ids.push(item.id()),
+                Known::Function(function) if of_trait.is_some() && function.owner().enclosing_trait() == of_trait => {
+                    for member in it.members() {
+                        if items.find(*member).is_some_and(|it| it.name() == wanted.name()) {
+                            ids.push(*member);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for id in ids {
+        found.extend(of_item(crates, id));
+    }
+    found
+}
+
+/// An item as it is written.
+struct Place<'a> {
+    path: &'a str,
+    text: &'a str,
+    /// Its spans may be in a text of the compiler's.
+    item: Item<'a>,
+    known: &'a types::Item,
+    session: &'a Session,
+    through: Vec<usize>,
+}
+
+impl<'a> Place<'a> {
+    /// Moves a span of the item to the file.
+    fn at(&self, span: Span) -> Span {
+        bodies::out_of(self.session, &self.through, span)
+    }
+
+    /// Whether a macro made it, so that the file doesn't have its text.
+    fn is_made(&self) -> bool {
+        part(self.text, self.at(self.item.span())) != Some(self.item.written().as_str())
+    }
+
+    /// `is_member` says that it is part of the item, and not the item.
+    fn source(&self, name: Span, start: usize, end: usize, is_member: bool) -> Source<'a> {
+        let (docs, start) = structure::docs(self.text, start);
+        let whole = self.known.path().uncounted();
+        // A function's own items are in a numbered block of it.
+        let names: Vec<&str> = whole.split("::").filter(|it| !it.starts_with("block-")).collect();
+        let whole = names.join("::");
+        let within = match whole.rsplit_once("::") {
+            Some((outer, _)) if !is_member => String::from(outer),
+            _ => whole,
+        };
+        Source {
+            path: self.path,
+            text: self.text,
+            name,
+            within,
+            header: structure::unindented(self.text, start, end),
+            docs,
+        }
+    }
+}
+
+fn find<'a>(crates: &'a Crates, id: ItemId) -> Option<Place<'a>> {
+    for it in &crates.all {
+        let Some(known) = it.session.items().find(id) else {
+            continue;
+        };
+        // An impl that leaves a default out has a method that only the trait writes.
+        let id = it.session.items().inherited_default(id).unwrap_or(id);
+        if let Some((file, item)) = it.session.written(id)
+            && let Some((module, through)) = bodies::way_from(&it.session, file)
+        {
+            let module = &it.session.modules()[module];
+            let place = Place {
+                path: module.path(),
+                text: module.source().as_str(),
+                item,
+                known,
+                session: &it.session,
+                through,
+            };
+            // While its file doesn't parse, the item is from an older text, and may be elsewhere now.
+            let is_old = part(place.text, place.at(item.span())).is_none()
+                || place.through.is_empty() && place.is_made();
+            return if is_old { None } else { Some(place) };
+        }
+    }
+    None
+}
+
+fn of_item<'a>(crates: &'a Crates, id: ItemId) -> Option<Source<'a>> {
+    let place = match find(crates, id) {
+        Some(place) => place,
+        None => return of_unlisted(crates, id),
+    };
+    let (text, item) = (place.text, place.item);
+    let span = place.at(item.span());
+    let (start, mut end) = (span.start() as usize, (span.start() + span.len()) as usize);
+    let name = match (structure::name_of(item), item.kind()) {
+        (Some(name), _) => place.at(name.span()),
+        (None, ItemKind::Impl(it)) => place.at(it.self_type().span()),
+        (None, _) => Span::new(span.start(), 0),
+    };
+    if place.is_made() {
+        let mut found = place.source(name, start, end, false);
+        let whole = expand::laid_out(item.written());
+        found.header = String::from(whole.split('{').next().unwrap_or("").trim());
+        return Some(found);
+    }
+    let has_braces = match item.kind() {
+        ItemKind::Function(it) => {
+            if let Some(body) = it.body() {
+                end = place.at(body.span()).start() as usize;
+            }
+            false
+        }
+        ItemKind::Struct(_) | ItemKind::Enum(_) => {
+            text.get(start..end)?.lines().count() > MOST_LINES
+        }
+        ItemKind::Trait(_) | ItemKind::Impl(_) => true,
+        _ => false,
+    };
+    if has_braces {
+        end = before_brace(text, start, end);
+    }
+    let mut found = place.source(name, start, end, false);
+
+    // An impl's own name is made up, so its header stands for it.
+    if let Known::Function(it) = place.known.kind()
+        && let Owner::Impl(owner) = it.owner()
+        && let Some(outer) = find(crates, owner)
+    {
+        let span = outer.at(outer.item.span());
+        let (start, end) = (span.start() as usize, (span.start() + span.len()) as usize);
+        let (_, declared) = structure::docs(outer.text, start);
+        let end = before_brace(outer.text, start, end);
+        let header = structure::unindented(outer.text, declared, end);
+        found.header = format!("{header}\n{}", found.header);
+        if let Some((module, _)) = found.within.rsplit_once("::") {
+            found.within = String::from(module);
+        }
+    }
+    Some(found)
+}
+
+/// Where the braces of an item start, after its comments and attributes.
+fn before_brace(text: &str, start: usize, end: usize) -> usize {
+    let (_, declared) = structure::docs(text, start);
+    match text.get(declared..end).and_then(|it| it.find('{')) {
+        Some(length) => declared + length,
+        None => end,
+    }
+}
+
+fn of_module<'a>(crates: &'a Crates, id: ItemId) -> Option<Source<'a>> {
+    for it in &crates.all {
+        if let Some(module) = it.session.modules().iter().find(|it| it.id() == id) {
+            let text = module.source().as_str();
+            let name = structure::file_stem(module.path());
+            return Some(Source {
+                path: module.path(),
+                text,
+                name: Span::new(0, 0),
+                within: String::from(it.session.definitions().krate()),
+                header: format!("mod {name}"),
+                docs: structure::file_docs(text),
+            });
+        }
+    }
+    None
+}
+
+/// Macros and modules inside a file aren't among the compiler's items.
+fn of_unlisted<'a>(crates: &'a Crates, id: ItemId) -> Option<Source<'a>> {
+    for it in &crates.all {
+        for module in it.session.modules() {
+            let text = module.source().as_str();
+            if let Some(item) = unlisted_in(module.file().file().items(), module.id(), id) {
+                let name = structure::name_of(item)?;
+                let keyword = match item.kind() {
+                    ItemKind::MacroRules { .. } => "macro_rules!",
+                    _ => "mod",
+                };
+                let (docs, _) = structure::docs(text, item.span().start() as usize);
+                return Some(Source {
+                    path: module.path(),
+                    text,
+                    name: name.span(),
+                    within: String::from(it.session.definitions().krate()),
+                    header: format!("{keyword} {}", name.as_str()),
+                    docs,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn unlisted_in<'a>(items: List<'a, Item<'a>>, module: ItemId, id: ItemId) -> Option<Item<'a>> {
+    for index in 0..items.len() {
+        let item = items.element(index);
+        match item.kind() {
+            ItemKind::MacroRules { name, .. } => {
+                if module.child(&format!("{}!", name.as_str())) == id {
+                    return Some(item);
+                }
+            }
+            ItemKind::Module { name, items: Some(inner) } => {
+                let own = module.child(name.as_str());
+                if own == id {
+                    return Some(item);
+                }
+                let found = unlisted_in(inner, own, id);
+                if found.is_some() {
+                    return found;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

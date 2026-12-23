@@ -1,0 +1,198 @@
+//! Names in contracts and other AnTT inside a `.rt` file. No type is known there, so a name leads to where an
+//! import says that it is from, or to a parameter.
+
+use crate::crates::{Crate, Crates};
+use crate::cursor;
+use crate::meaning::Reader;
+use crate::project;
+use crate::source;
+use base::Span;
+use std::fs;
+
+/// In a row, of modules that only pass a name on.
+const MOST_MODULES: usize = 5;
+
+const MODIFIERS: [&str; 7] = ["pub", "abbrev", "unfoldable", "instance", "data", "record", "axiom"];
+
+pub struct Named {
+    pub word: Span,
+    /// The declaration, for a reader.
+    pub shown: String,
+    pub docs: String,
+    /// The file that has it with its text, unless that is the same file.
+    pub file: Option<(String, String)>,
+    pub at: Option<Span>,
+}
+
+pub fn at(crates: &Crates, (position, module): (usize, usize), text: &str, offset: usize) -> Option<Named> {
+    cursor::at(text, offset)?;
+    let word = word_at(text, offset)?;
+    let name = &text[word.start() as usize..(word.start() + word.len()) as usize];
+    let own = &crates.all[position];
+    if let Some((from, name)) = import_of(text, name) {
+        let (path, text, declared) = follow(crates, own, String::from(from), String::from(name))?;
+        let (docs, shown) = (docs_above(&text, declared.line), declared.shown);
+        return Some(Named { word, shown, docs, file: Some((path, text)), at: Some(declared.name) });
+    }
+
+    let mut reader = Reader::new(own, module, text);
+    let index = *reader.around(word).first()?;
+    let id = reader.places[index].id;
+    let (mut shown, mut at) = (String::new(), None);
+    if name == "result" {
+        shown = format!("result: {}", source::signature(crates, id)?.split_once(" -> ").map_or("()", |it| it.1));
+    } else {
+        let body = reader.body(index)?;
+        for it in body.types.tree.declarations() {
+            let span = body.placed(it.name());
+            if at.is_none() && crate::meaning::part(text, span) == Some(name) && span.start() < word.start() {
+                shown = format!("{name}: {}", body.name_of(it.ty())?);
+                at = Some(span);
+            }
+        }
+        at?;
+    }
+    Some(Named { word, shown, docs: String::new(), file: None, at })
+}
+
+fn is_part(it: char) -> bool {
+    it.is_alphanumeric() || matches!(it, '_' | '-' | '\'')
+}
+
+fn word_at(text: &str, offset: usize) -> Option<Span> {
+    let start = text.get(..offset)?.trim_end_matches(is_part).len();
+    let rest = &text[start..];
+    let length = rest.len() - rest.trim_start_matches(is_part).len();
+    if length == 0 { None } else { Some(Span::new(start as u32, length as u32)) }
+}
+
+/// The module that a text imports a name from, and what it is called there.
+fn import_of<'a>(text: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let mut rest = text;
+    while let Some(at) = rest.find("from ") {
+        let is_word = !rest[..at].ends_with(is_part);
+        rest = &rest[at + 5..];
+        let Some((module, after)) = rest.split_once(" use") else {
+            return None;
+        };
+        if !is_word || module.contains(char::is_whitespace) || module.is_empty() {
+            continue;
+        }
+        // The list goes on after each comma.
+        for item in after.split(',') {
+            let words: Vec<&str> = item.split(|it: char| it.is_whitespace() || matches!(it, '}' | ';')).filter(|it| !it.is_empty()).collect();
+            let is_renamed = words.get(1) == Some(&"as");
+            let length = if is_renamed { 3 } else { 1 };
+            if words.get(length - 1) == Some(&name) {
+                return Some((module, words[0]));
+            }
+            if words.len() != length || item.contains(|it: char| matches!(it, '}' | ';')) {
+                break;
+            }
+        }
+    }
+    None
+}
+
+struct Declared {
+    line: usize,
+    name: Span,
+    shown: String,
+}
+
+fn follow(crates: &Crates, own: &Crate, module: String, name: String) -> Option<(String, String, Declared)> {
+    let (mut module, mut name) = (module, name);
+    for _ in 0..MOST_MODULES {
+        let path = file_of(crates, own, &module)?;
+        let text = fs::read_to_string(&path).ok()?;
+        if let Some(declared) = declaration(&text, &name) {
+            return Some((path, text, declared));
+        }
+        let (next, other) = import_of(&text, &name)?;
+        (module, name) = (String::from(next), String::from(other));
+    }
+    None
+}
+
+/// The file of a module such as `Rattle.core.specs.Lists` or `RattleLemmas.Options`.
+fn file_of(crates: &Crates, own: &Crate, module: &str) -> Option<String> {
+    let mut parts: Vec<&str> = module.split('.').collect();
+    let library = parts.remove(0);
+    let mut folder = if library == "Rattle" {
+        if parts.len() < 2 {
+            return None;
+        }
+        let krate = parts.remove(0);
+        let it = if krate == "crate" { own } else { crates.all.iter().find(|it| it.name() == krate)? };
+        let package = project::package_of(&it.root)?;
+        match (parts.remove(0), parts.first()) {
+            ("specs", Some(&"Lemmas")) => {
+                parts.remove(0);
+                format!("{package}/lemmas")
+            }
+            ("specs", _) => format!("{package}/specs"),
+            _ => return None,
+        }
+    } else {
+        project::antt_library(library, &own.root, crates.rattle())?
+    };
+    if parts.is_empty() {
+        parts.push("Lib");
+    }
+    for part in parts {
+        folder.push_str(&format!("/{part}"));
+    }
+    Some(format!("{folder}.antt"))
+}
+
+/// Where a module declares a name: a signature, a type, or one of a type's constructors or fields.
+fn declaration(text: &str, name: &str) -> Option<Declared> {
+    let mut start = 0;
+    for line in text.split('\n') {
+        let mut rest = line.trim_start();
+        while let Some((word, after)) = rest.split_once(' ')
+            && MODIFIERS.contains(&word)
+        {
+            rest = after.trim_start();
+        }
+        let from = start + line.len() - rest.len();
+        // Levels in braces may follow the name.
+        let head = rest.split(" :").next().unwrap_or("").split(" {").next().unwrap_or("");
+        if rest.contains(" :")
+            && head.split(' ').all(|it| !it.is_empty() && !matches!(it, "--" | "=" | "from" | "λ"))
+            && let Some(index) = head.split(' ').position(|it| it == name)
+        {
+            let before: usize = head.split(' ').take(index).map(|it| it.len() + 1).sum();
+            let own = Span::new((from + before) as u32, name.len() as u32);
+            return Some(Declared { line: start, name: own, shown: block(&text[start..]) });
+        }
+        start += line.len() + 1;
+    }
+    None
+}
+
+/// A line and those below it that are further in.
+fn block(text: &str) -> String {
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    let first = text.split('\n').next().unwrap_or("");
+    let mut lines = vec![first.trim()];
+    for line in text.split('\n').skip(1) {
+        if line.trim().is_empty() || depth(line) <= depth(first) {
+            break;
+        }
+        lines.push(&line[depth(first)..]);
+    }
+    lines.join("\n")
+}
+
+fn docs_above(text: &str, line: usize) -> String {
+    let mut docs = Vec::new();
+    for it in text[..line].trim_end_matches('\n').rsplit('\n') {
+        match it.trim_start().strip_prefix("--") {
+            Some(comment) => docs.push(comment.trim()),
+            None => break,
+        }
+    }
+    docs.reverse();
+    docs.join("\n")
+}

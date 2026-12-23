@@ -1,0 +1,357 @@
+//! Semantic tokens: what each name in a file is, for its colour. The grammar colours the rest.
+
+use crate::bodies::{Body, holds};
+use crate::crates::Crates;
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use crate::meaning::{self, Meaning, Reader, part, path_to};
+use crate::structure;
+use base::{ItemId, Span};
+use driver::Session;
+use std::collections::{HashMap, HashSet};
+use syntax::{AnyNode, Form, TokenKind};
+use types::{ItemKind, Owner};
+
+/// In the order of `Kind`.
+const KINDS: [&str; 16] = [
+    "namespace",
+    "struct",
+    "enum",
+    "interface",
+    "typeAlias",
+    "typeParameter",
+    "enumMember",
+    "function",
+    "method",
+    "macro",
+    "const",
+    "static",
+    "parameter",
+    "variable",
+    "property",
+    "type",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Namespace,
+    Struct,
+    Enum,
+    Interface,
+    Alias,
+    Generic,
+    Variant,
+    Function,
+    Method,
+    Macro,
+    Const,
+    Static,
+    Parameter,
+    Variable,
+    Property,
+    Type,
+}
+
+const MODIFIERS: [&str; 2] = ["declaration", "mutable"];
+const DECLARATION: usize = 1;
+const MUTABLE: usize = 2;
+
+pub fn legend() -> Json {
+    let list = |names: &[&str]| Json::List(names.iter().map(|it| Json::text(it)).collect());
+    object(vec![("tokenTypes", list(&KINDS)), ("tokenModifiers", list(&MODIFIERS))])
+}
+
+/// Those between the bytes `from` and `to`.
+pub fn of_file(
+    crates: &Crates,
+    position: usize,
+    module: usize,
+    text: &str,
+    (from, to): (usize, usize),
+    lines: &Lines<'_>,
+) -> Json {
+    let mut reader = Reader::new(&crates.all[position], module, text);
+    let mut names = Names {
+        session: reader.session,
+        text,
+        roles: HashMap::new(),
+        generics: Vec::new(),
+        clauses: Vec::new(),
+        nested: HashSet::new(),
+    };
+    let file = syntax::parse_file(text);
+    names.read_syntax(file.root(), 0);
+    let mut inner = Vec::new();
+    meaning::inner_modules(file.items(), reader.module.id(), &mut inner);
+    for index in 0..reader.places.len() {
+        let place = &reader.places[index];
+        let (id, span, is_made) = (place.id, place.span, place.is_made);
+        let is_nested = !place.through.is_empty();
+        let is_near = span.start() as usize <= to && (span.start() + span.len()) as usize >= from;
+        if is_near && reader.is_current(span) {
+            // A name in a body is looked up where the body's own items are.
+            if is_nested && !is_made {
+                inner.push((span, id));
+                names.nested.extend(structure::name_of(place.item.item()).map(|it| String::from(it.as_str())));
+            }
+            if let Some(body) = reader.body(index) {
+                names.read_types(body);
+            }
+        }
+    }
+    let mut known: HashMap<(ItemId, String), Option<Kind>> = HashMap::new();
+    let (mut data, mut last) = (Vec::new(), (0, 0));
+    let bytes = text.as_bytes();
+    let (mut at, mut clause) = (0, 0);
+    names.clauses.sort();
+    while at < bytes.len() {
+        at += syntax::trivia_len(&bytes[at..]);
+        while clause < names.clauses.len() && names.clauses[clause].1 <= at {
+            clause += 1;
+        }
+        if clause < names.clauses.len() && names.clauses[clause].0 <= at {
+            at = names.clauses[clause].1;
+            continue;
+        }
+        let (kind, len) = syntax::first_token(&bytes[at.min(bytes.len())..]);
+        if kind == TokenKind::End || at > to {
+            break;
+        }
+        let word = Span::new(at as u32, len as u32);
+        at += len.max(1);
+        if kind != TokenKind::Identifier || at < from {
+            continue;
+        }
+        let place = innermost(&inner, word).unwrap_or(reader.module.id());
+        let name = part(text, word).unwrap_or("");
+        let nested = if names.nested.contains(name) { reader.nested(word, name) } else { None };
+        let found = match (names.roles.get(&word.start()), nested) {
+            (Some(role), _) => Some(*role),
+            (None, Some(id)) => names.kind_of(&Meaning::Item(id), word).map(|it| (it, 0)),
+            (None, None) => names.look_up(file.items(), place, word, &mut known).map(|it| (it, 0)),
+        };
+        let Some((kind, modifiers)) = found else {
+            continue;
+        };
+        let (line, column) = lines.columns(word.start() as usize);
+        let (_, end) = lines.columns((word.start() + word.len()) as usize);
+        let (last_line, last_column) = last;
+        let gap = if line == last_line { column - last_column } else { column };
+        for number in [line - last_line, gap, end - column, kind as usize, modifiers] {
+            data.push(Json::count(number));
+        }
+        last = (line, column);
+    }
+    object(vec![("data", Json::List(data))])
+}
+
+struct Names<'a> {
+    session: &'a Session,
+    text: &'a str,
+    /// By where the name starts. These need no lookup.
+    roles: HashMap<u32, (Kind, usize)>,
+    /// The name of a type parameter, and what it is a parameter of.
+    generics: Vec<(String, Span)>,
+    /// Text that is AnTT, from its keyword on.
+    clauses: Vec<(usize, usize)>,
+    /// The names of the items that are inside functions.
+    nested: HashSet<String>,
+}
+
+impl<'a> Names<'a> {
+    /// `origin` is where the tree's text starts in the file.
+    fn read_syntax(&mut self, root: AnyNode<'_>, origin: u32) {
+        let mut pending = vec![(root, root)];
+        while let Some((node, outer)) = pending.pop() {
+            let children = node.children();
+            let whole = Span::new(origin + node.span().start(), node.span().len());
+            let mut note = |index: usize, kind: Kind, modifiers: usize| {
+                let name = children.element(index);
+                if name.form() != Form::Absent && name.span().len() > 0 {
+                    self.roles.insert(origin + name.span().start(), (kind, modifiers));
+                }
+            };
+            match node.form() {
+                Form::FieldAccess => note(1, Kind::Property, 0),
+                Form::MethodCall => note(1, Kind::Method, 0),
+                Form::FieldValue | Form::FieldPattern => note(0, Kind::Property, 0),
+                Form::Field => note(3, Kind::Property, DECLARATION),
+                Form::Variant => note(1, Kind::Variant, DECLARATION),
+                Form::Struct | Form::TupleStruct => note(0, Kind::Struct, DECLARATION),
+                Form::Enum => note(0, Kind::Enum, DECLARATION),
+                Form::Trait => note(0, Kind::Interface, DECLARATION),
+                Form::TypeAlias => note(0, Kind::Alias, DECLARATION),
+                Form::Const => note(0, Kind::Const, DECLARATION),
+                Form::Static => note(1, Kind::Static, DECLARATION),
+                Form::Module => note(0, Kind::Namespace, DECLARATION),
+                Form::MacroRules => note(0, Kind::Macro, DECLARATION),
+                Form::Function => {
+                    let parameters = children.element(3).children();
+                    let has_self = parameters.len() > 0
+                        && (parameters.element(0).form() == Form::Receiver
+                            || part(self.text, Span::new(origin + parameters.element(0).span().start(), 4))
+                                == Some("self"));
+                    note(1, if has_self { Kind::Method } else { Kind::Function }, DECLARATION);
+                }
+                Form::TypeParameter | Form::ConstParameter => {
+                    note(1, Kind::Generic, DECLARATION);
+                    let name = children.element(1).span();
+                    if let Some(name) = part(self.text, Span::new(origin + name.start(), name.len())) {
+                        let outer = Span::new(origin + outer.span().start(), outer.span().len());
+                        self.generics.push((String::from(name), outer));
+                    }
+                }
+                Form::Parameter => {
+                    let pattern = children.element(0);
+                    let name = match pattern.form() {
+                        Form::Binding => pattern.children().element(3),
+                        _ => pattern,
+                    };
+                    if matches!(name.form(), Form::Token) && name.token() == TokenKind::Identifier {
+                        let is_mutable = pattern.form() == Form::Binding;
+                        let modifiers = DECLARATION | if is_mutable { MUTABLE } else { 0 };
+                        self.roles.insert(origin + name.span().start(), (Kind::Parameter, modifiers));
+                    }
+                }
+                Form::Clause | Form::GhostMacro | Form::Ghost | Form::GhostUse | Form::GhostField => {
+                    let start = whole.start() as usize;
+                    self.clauses.push((start, start + whole.len() as usize));
+                }
+                _ => {}
+            }
+            if let Some(body) = node.function_body()
+                && let Ok(tree) = syntax::parse_body(body.as_str())
+            {
+                self.read_syntax(tree.root(), origin + body.span().start());
+            }
+            // A list is only part of the node that its members belong to.
+            let outer = if node.form() == Form::List { outer } else { node };
+            for index in 0..children.len() {
+                pending.push((children.element(index), outer));
+            }
+        }
+    }
+
+    /// The variables of an item's body.
+    fn read_types(&mut self, body: &Body<'_>) {
+        let (mut kinds, all) = (Vec::new(), body.types.tree.declarations());
+        for it in all {
+            let name = body.placed(it.name());
+            let kind = match self.roles.get(&name.start()) {
+                Some((Kind::Parameter, _)) => Kind::Parameter,
+                _ => Kind::Variable,
+            };
+            let mutable = if it.is_mutable() { MUTABLE } else { 0 };
+            kinds.push((kind, mutable));
+            if self.is_name(name) {
+                // `Point { x }` names a field and a variable at once, and is shown as the variable.
+                self.roles.insert(name.start(), (kind, mutable | DECLARATION));
+            }
+        }
+        for (kind, _, span) in body.types.tree.nodes() {
+            let span = body.placed(*span);
+            // The iterator of a `for` is a variable too, with another's name in its place.
+            if let typeck::ExprKind::Variable(variable) = kind
+                && let Some(known) = kinds.get(variable.index())
+                && self.is_name(span)
+                && part(self.text, body.placed(all[variable.index()].name())) == part(self.text, span)
+                && !matches!(self.roles.get(&span.start()), Some((_, modifiers)) if modifiers & DECLARATION > 0)
+            {
+                self.roles.insert(span.start(), *known);
+            }
+        }
+    }
+
+    fn is_name(&self, span: Span) -> bool {
+        let word = part(self.text, span).unwrap_or("");
+        !word.is_empty() && word.chars().all(|it| it.is_alphanumeric() || it == '_') && word != "self"
+    }
+
+    fn look_up(
+        &self,
+        items: syntax::List<'_, syntax::Item<'_>>,
+        place: ItemId,
+        word: Span,
+        known: &mut HashMap<(ItemId, String), Option<Kind>>,
+    ) -> Option<Kind> {
+        let before = self.text[..word.start() as usize].trim_end();
+        let after = self.text[(word.start() + word.len()) as usize..].trim_start();
+        let is_called = after.starts_with('(') || after.starts_with("::<");
+        // A macro's arguments have no tree.
+        if before.ends_with('.') && !before.ends_with("..") {
+            return Some(if is_called { Kind::Method } else { Kind::Property });
+        }
+        if after.starts_with('!') && !after.starts_with("!=") {
+            return Some(Kind::Macro);
+        }
+
+        let mut path = path_to(self.text, word);
+        if path.len() == 1
+            && let Some(import) = meaning::imported(items, word)
+        {
+            path = import;
+        }
+        let is_generic = |it: &&(String, Span)| it.0 == path[0] && holds(it.1, word);
+        if self.generics.iter().find(is_generic).is_some() {
+            return Some(if path.len() == 1 { Kind::Generic } else { by_case(path[path.len() - 1], is_called) });
+        }
+        let key = (place, path.join("::"));
+        if let Some(kind) = known.get(&key) {
+            return *kind;
+        }
+        let mut kind = meaning::named(self.session, place, &path).and_then(|it| self.kind_of(&it, word));
+        // The checker alone follows a path through a type, so the name's own form has to do.
+        if kind.is_none() && path.len() > 1 {
+            kind = Some(by_case(path[path.len() - 1], is_called));
+        }
+        known.insert(key, kind);
+        kind
+    }
+
+    fn kind_of(&self, meaning: &Meaning, word: Span) -> Option<Kind> {
+        let id = match meaning {
+            Meaning::Item(id) => *id,
+            Meaning::Variant { .. } => return Some(Kind::Variant),
+            _ => return None,
+        };
+        let Some(item) = self.session.items().find(id) else {
+            // What isn't an item is a module, or a macro as in `derive(Debug)`.
+            let name = part(self.text, word).unwrap_or("");
+            let is_macro = name.starts_with(|it: char| it.is_uppercase());
+            return Some(if is_macro { Kind::Macro } else { Kind::Namespace });
+        };
+        Some(match item.kind() {
+            ItemKind::Type(it) => if it.is_enum() { Kind::Enum } else { Kind::Struct },
+            ItemKind::Trait(_) => Kind::Interface,
+            ItemKind::Impl(_) => return None,
+            ItemKind::Function(it) => match it.owner() {
+                Owner::Impl(_) | Owner::Trait(..) if it.receiver().is_some() => Kind::Method,
+                _ => Kind::Function,
+            },
+            ItemKind::Alias(_) => Kind::Alias,
+            ItemKind::Const(_) => Kind::Const,
+            ItemKind::Static(_) | ItemKind::ThreadLocal(_) => Kind::Static,
+        })
+    }
+}
+
+/// `Self::MOST`, `Self::new` and `Self::Item`.
+fn by_case(name: &str, is_called: bool) -> Kind {
+    if name.chars().all(|it| !it.is_lowercase()) && name.len() > 1 {
+        Kind::Const
+    } else if name.starts_with(|it: char| it.is_uppercase()) {
+        if is_called { Kind::Variant } else { Kind::Type }
+    } else {
+        Kind::Function
+    }
+}
+
+fn innermost(inner: &[(Span, ItemId)], word: Span) -> Option<ItemId> {
+    let mut best: Option<(Span, ItemId)> = None;
+    for &(span, id) in inner {
+        if holds(span, word) && best.is_none_or(|it| span.len() < it.0.len()) {
+            best = Some((span, id));
+        }
+    }
+    Some(best?.1)
+}

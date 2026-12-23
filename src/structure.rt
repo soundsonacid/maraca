@@ -1,0 +1,481 @@
+//! What needs only one file's syntax: its outline, its folds, growing a selection, and its layout.
+
+use crate::json::{Json, object};
+use crate::lines::Lines;
+use base::{SourceFile, Span};
+use syntax::{AnyNode, Fields, Form, Generic, Ident, Item, ItemKind, List, TokenKind};
+
+// The protocol's numbers for kinds of symbols.
+const MODULE: i64 = 2;
+const METHOD: i64 = 6;
+const FIELD: i64 = 8;
+const ENUM: i64 = 10;
+const INTERFACE: i64 = 11;
+const FUNCTION: i64 = 12;
+const CONSTANT: i64 = 14;
+const OBJECT: i64 = 19;
+const VARIANT: i64 = 22;
+const STRUCT: i64 = 23;
+const TYPE: i64 = 26;
+
+pub fn outline(text: &str, is_utf8: bool) -> Json {
+    let (file, lines) = (syntax::parse_file(text), Lines::new(text, is_utf8));
+    Json::List(symbols(file.items(), text, &lines, false))
+}
+
+fn symbols(items: List<'_, Item<'_>>, text: &str, lines: &Lines<'_>, in_type: bool) -> Vec<Json> {
+    let mut all = Vec::new();
+    for index in 0..items.len() {
+        let item = items.element(index);
+        let whole = item.span();
+        let mut inner = Vec::new();
+        let (kind, name, at) = match item.kind() {
+            ItemKind::Function(it) => {
+                let kind = if in_type { METHOD } else { FUNCTION };
+                (kind, String::from(it.name().as_str()), it.name().span())
+            }
+            ItemKind::Struct(it) => {
+                inner = fields(it.fields(), lines);
+                (STRUCT, String::from(it.name().as_str()), it.name().span())
+            }
+            ItemKind::Enum(it) => {
+                let variants = it.variants();
+                for index in 0..variants.len() {
+                    let name = variants.element(index).name();
+                    inner.push(symbol(VARIANT, name.as_str(), name.span(), name.span(), Vec::new(), lines));
+                }
+                (ENUM, String::from(it.name().as_str()), it.name().span())
+            }
+            ItemKind::Trait(it) => {
+                inner = symbols(it.members(), text, lines, true);
+                (INTERFACE, String::from(it.name().as_str()), it.name().span())
+            }
+            ItemKind::Impl(it) => {
+                inner = symbols(it.members(), text, lines, true);
+                (OBJECT, heading(text, whole), it.self_type().span())
+            }
+            ItemKind::Module { name, items, .. } => {
+                if let Some(items) = items {
+                    inner = symbols(items, text, lines, false);
+                }
+                (MODULE, String::from(name.as_str()), name.span())
+            }
+            ItemKind::Const { name, .. } | ItemKind::Static { name, .. } => {
+                (CONSTANT, String::from(name.as_str()), name.span())
+            }
+            ItemKind::TypeAlias { name, .. } => (TYPE, String::from(name.as_str()), name.span()),
+            ItemKind::MacroRules { name, .. } => {
+                (FUNCTION, format!("{}!", name.as_str()), name.span())
+            }
+            _ => continue,
+        };
+        all.push(symbol(kind, &name, whole, at, inner, lines));
+    }
+    all
+}
+
+fn fields(fields: Fields<'_>, lines: &Lines<'_>) -> Vec<Json> {
+    let mut all = Vec::new();
+    if let Fields::Named(list) = fields {
+        for index in 0..list.len() {
+            let name = match list.element(index).kind() {
+                syntax::FieldKind::Real { name: Some(name), .. } => name,
+                syntax::FieldKind::Ghost { name, .. } => name,
+                _ => continue,
+            };
+            all.push(symbol(FIELD, name.as_str(), name.span(), name.span(), Vec::new(), lines));
+        }
+    }
+    all
+}
+
+fn symbol(kind: i64, name: &str, whole: Span, at: Span, inner: Vec<Json>, lines: &Lines<'_>) -> Json {
+    object(vec![
+        ("name", Json::text(name)),
+        ("kind", Json::Number(kind)),
+        ("range", lines.span(whole)),
+        ("selectionRange", lines.span(at)),
+        ("children", Json::List(inner)),
+    ])
+}
+
+/// `impl A for B`, from the text of an impl.
+fn heading(text: &str, span: Span) -> String {
+    let start = span.start() as usize;
+    let whole = text.get(start..start + span.len() as usize).unwrap_or("");
+    let from = whole.find("impl").unwrap_or(0);
+    let head = whole[from..].split('{').next().unwrap_or("");
+    let head = head.split("where").next().unwrap_or("");
+    let words: Vec<&str> = head.split_whitespace().collect();
+    words.join(" ")
+}
+
+/// Every pair of brackets over several lines, runs of comments, and runs of imports. It reads tokens and no
+/// tree, so an error elsewhere in the file changes nothing.
+pub fn folds(text: &str, is_utf8: bool) -> Json {
+    let (bytes, lines) = (text.as_bytes(), Lines::new(text, is_utf8));
+    let (mut all, mut open, mut at) = (Vec::new(), Vec::new(), 0);
+    while at < bytes.len() {
+        at += syntax::trivia_len(&bytes[at..]);
+        let (kind, len) = syntax::first_token(&bytes[at.min(bytes.len())..]);
+        match kind {
+            TokenKind::End => break,
+            TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
+                open.push(lines.line_of(at));
+            }
+            TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
+                let end = lines.line_of(at);
+                if let Some(start) = open.pop()
+                    && end > start + 1
+                {
+                    all.push(fold(start, end - 1, None));
+                }
+            }
+            _ => {}
+        }
+        at += len.max(1);
+    }
+    add_runs(text, "//", "comment", &mut all);
+    add_runs(text, "use ", "imports", &mut all);
+    Json::List(all)
+}
+
+fn add_runs(text: &str, prefix: &str, kind: &str, all: &mut Vec<Json>) {
+    let mut start = None;
+    let mut count = 0;
+    for (index, line) in text.split('\n').enumerate() {
+        count = index;
+        if line.trim_start().starts_with(prefix) {
+            start = start.or(Some(index));
+        } else if let Some(first) = start.take()
+            && index > first + 1
+        {
+            all.push(fold(first, index - 1, Some(kind)));
+        }
+    }
+    if let Some(first) = start
+        && count > first
+    {
+        all.push(fold(first, count, Some(kind)));
+    }
+}
+
+fn fold(start: usize, end: usize, kind: Option<&str>) -> Json {
+    let mut members = vec![("startLine", Json::count(start)), ("endLine", Json::count(end))];
+    if let Some(kind) = kind {
+        members.push(("kind", Json::text(kind)));
+    }
+    object(members)
+}
+
+/// The ranges around an offset, each inside the next.
+pub fn selection(text: &str, offset: usize, lines: &Lines<'_>) -> Json {
+    let mut spans = vec![(0, text.len())];
+    let file = syntax::parse_file(text);
+    if let Some(body) = descend(file.root(), 0, offset, &mut spans) {
+        let start = body.start() as usize;
+        let written = text.get(start..start + body.len() as usize).unwrap_or("");
+        if let Ok(body) = syntax::parse_body(written) {
+            descend(body.root(), start, offset, &mut spans);
+        }
+    }
+
+    // A macro's arguments have no tree, but they have brackets and words.
+    for (start, end) in tokens_around(text, offset) {
+        if let Some(&(outer_start, outer_end)) = spans.last()
+            && outer_start <= start
+            && end <= outer_end
+            && end - start < outer_end - outer_start
+        {
+            spans.push((start, end));
+        }
+    }
+
+    let mut json = Json::Null;
+    for (start, end) in spans {
+        let mut members = vec![("range", lines.range(start, end))];
+        if json != Json::Null {
+            members.push(("parent", json));
+        }
+        json = object(members);
+    }
+    json
+}
+
+/// What is between each pair of brackets around the offset, from the outside in, and then the token there.
+fn tokens_around(text: &str, offset: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let (mut pairs, mut open, mut token, mut at) = (Vec::new(), Vec::new(), None, 0);
+    while at < bytes.len() {
+        at += syntax::trivia_len(&bytes[at..]);
+        let (kind, len) = syntax::first_token(&bytes[at.min(bytes.len())..]);
+        match kind {
+            TokenKind::End => break,
+            TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
+                open.push(at + len);
+            }
+            TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
+                if let Some(start) = open.pop()
+                    && start <= offset
+                    && offset <= at
+                {
+                    pairs.push((start, at));
+                }
+            }
+            // Of two that meet at the offset, a word is meant, or else the later one.
+            _ if at <= offset
+                && offset <= at + len
+                && (token.is_none() || syntax::is_word(bytes[at])) => token = Some((at, at + len)),
+            _ => {}
+        }
+        at += len.max(1);
+    }
+    pairs.reverse();
+    pairs.extend(token);
+    pairs
+}
+
+/// Adds the spans of the nodes that have the offset, from the outside in. It ends at a function's body,
+/// which has a tree of its own, and gives that body's span.
+fn descend(root: AnyNode<'_>, origin: usize, offset: usize, spans: &mut Vec<(usize, usize)>) -> Option<Span> {
+    let mut node = root;
+    loop {
+        if let Some(body) = node.function_body()
+            && holds(body.span(), origin, offset)
+        {
+            return Some(body.span());
+        }
+        let children = node.children();
+        let mut inner = None;
+        for index in 0..children.len() {
+            let child = children.element(index);
+            if child.form() != Form::Absent && holds(child.span(), origin, offset) {
+                inner = Some(child);
+            }
+        }
+        node = inner?;
+        let start = origin + node.span().start() as usize;
+        let span = (start, start + node.span().len() as usize);
+        if spans.last() != Some(&span) {
+            spans.push(span);
+        }
+    }
+}
+
+fn holds(span: Span, origin: usize, offset: usize) -> bool {
+    let start = origin + span.start() as usize;
+    start <= offset && offset <= start + span.len() as usize && span.len() > 0
+}
+
+/// One edit from the first byte that changes to the last, or none if the file is laid out already or can't be.
+pub fn layout(text: &str, lines: &Lines<'_>) -> Json {
+    let Ok(source) = SourceFile::new(String::from(text)) else {
+        return Json::Null;
+    };
+    let Ok(output) = format::format(&source) else {
+        return Json::Null;
+    };
+    let new = output.as_str();
+    if new == text {
+        return Json::List(Vec::new());
+    }
+
+    let mut start = 0;
+    for (a, b) in text.chars().zip(new.chars()) {
+        if a != b {
+            break;
+        }
+        start += a.len_utf8();
+    }
+    let mut kept = 0;
+    for (a, b) in text[start..].chars().rev().zip(new[start..].chars().rev()) {
+        if a != b {
+            break;
+        }
+        kept += a.len_utf8();
+    }
+    Json::List(vec![object(vec![
+        ("range", lines.range(start, text.len() - kept)),
+        ("newText", Json::text(&new[start..new.len() - kept])),
+    ])])
+}
+
+/// The name at an offset, or just before it.
+pub fn word_at(text: &str, offset: usize) -> Option<Span> {
+    let &(start, end) = tokens_around(text, offset).last()?;
+    let word = text.get(start..end)?;
+    let is_name = word.chars().all(|it| it.is_alphanumeric() || it == '_')
+        && !word.starts_with(|it: char| it.is_ascii_digit());
+    if is_name && !word.is_empty() { Some(Span::new(start as u32, (end - start) as u32)) } else { None }
+}
+
+/// The name in a string's `{name}` or `{name:?}` at an offset.
+pub fn capture_at(text: &str, offset: usize) -> Option<Span> {
+    capture_in(text, *tokens_around(text, offset).last()?, offset)
+}
+
+/// The same, given the string.
+pub fn capture_in(text: &str, (start, end): (usize, usize), offset: usize) -> Option<Span> {
+    let literal = text.get(start..end)?;
+    if !literal.contains('"') {
+        return None;
+    }
+    let is_part = |it: char| it.is_alphanumeric() || it == '_';
+    let before = &text[start..offset];
+    let from = start + before.trim_end_matches(is_part).len();
+    let rest = &text[from..end];
+    let length = rest.len() - rest.trim_start_matches(is_part).len();
+    let opened = &text[start..from];
+    let is_capture = opened.ends_with('{')
+        && !opened.ends_with("{{")
+        && rest[length..].starts_with(['}', ':'])
+        && length > 0
+        && !rest.starts_with(|it: char| it.is_ascii_digit());
+    if is_capture { Some(Span::new(from as u32, length as u32)) } else { None }
+}
+
+/// The end of a generic parameter, at a comma or at the `>` of the list.
+pub fn end_of_generic(text: &str, start: usize) -> usize {
+    let (mut depth, mut before) = (0usize, ' ');
+    for (at, it) in text[start..].char_indices() {
+        match it {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' if before == '-' => {}
+            ',' | '>' if depth == 0 => return start + at,
+            '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        before = it;
+    }
+    text.len()
+}
+
+pub fn name_of(item: Item<'_>) -> Option<Ident<'_>> {
+    match item.kind() {
+        ItemKind::Function(it) => Some(it.name()),
+        ItemKind::Struct(it) => Some(it.name()),
+        ItemKind::Enum(it) => Some(it.name()),
+        ItemKind::Trait(it) => Some(it.name()),
+        ItemKind::Module { name, .. }
+        | ItemKind::Const { name, .. }
+        | ItemKind::Static { name, .. }
+        | ItemKind::TypeAlias { name, .. }
+        | ItemKind::MacroRules { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+pub fn generics(item: Item<'_>) -> Option<List<'_, Generic<'_>>> {
+    Some(match item.kind() {
+        ItemKind::Function(it) => it.generics(),
+        ItemKind::Struct(it) => it.generics(),
+        ItemKind::Enum(it) => it.generics(),
+        ItemKind::Trait(it) => it.generics(),
+        ItemKind::Impl(it) => it.generics(),
+        ItemKind::TypeAlias { generics, .. } => generics,
+        _ => return None,
+    })
+}
+
+pub fn line_start(text: &str, offset: usize) -> usize {
+    text[..offset].rfind('\n').map_or(0, |it| it + 1)
+}
+
+/// The end of a list's element, which is at a comma or the list's closing bracket.
+pub fn end_of_element(text: &str, start: usize) -> usize {
+    let (bytes, mut at, mut depth) = (text.as_bytes(), start, 0usize);
+    while at < bytes.len() {
+        at += syntax::trivia_len(&bytes[at..]);
+        let (kind, len) = syntax::first_token(&bytes[at.min(bytes.len())..]);
+        match kind {
+            TokenKind::End => break,
+            TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => depth += 1,
+            TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            TokenKind::Comma if depth == 0 => break,
+            _ => {}
+        }
+        at += len.max(1);
+    }
+    at.min(bytes.len())
+}
+
+/// The doc comments of what starts at an offset, and where it starts after those and its attributes.
+pub fn docs(text: &str, start: usize) -> (String, usize) {
+    let mut top = line_start(text, start);
+    while top > 0 {
+        let above = line_start(text, top - 1);
+        let line = text[above..top].trim_start();
+        if !(line.starts_with("///") || line.starts_with("#[")) {
+            break;
+        }
+        top = above;
+    }
+
+    let (mut docs, mut at) = (String::new(), top);
+    loop {
+        at += text[at..].len() - text[at..].trim_start().len();
+        let rest = &text[at..];
+        if rest.starts_with("#[") {
+            at = end_of_element(text, at + 2) + 1;
+        } else if rest.starts_with("//") {
+            let line = rest.lines().next().unwrap_or("");
+            if let Some(words) = line.strip_prefix("///") {
+                docs.push_str(words.strip_prefix(' ').unwrap_or(words));
+                docs.push('\n');
+            }
+            at += line.len();
+        } else {
+            return (docs, at);
+        }
+        if at >= text.len() {
+            return (docs, text.len());
+        }
+    }
+}
+
+/// A file's `//!` lines.
+pub fn file_docs(text: &str) -> String {
+    let mut docs = String::new();
+    for line in text.lines() {
+        if let Some(words) = line.strip_prefix("//!") {
+            docs.push_str(words.strip_prefix(' ').unwrap_or(words));
+            docs.push('\n');
+        } else if !(line.is_empty() || line.starts_with("//")) {
+            break;
+        }
+    }
+    docs
+}
+
+/// A module's name, by its file's.
+pub fn file_stem(path: &str) -> &str {
+    let mut names = path.rsplit('/');
+    let file = names.next().unwrap_or("");
+    let stem = file.split('.').next().unwrap_or("");
+    if stem == "mod" { names.next().unwrap_or(stem) } else { stem }
+}
+
+/// The spaces that the offset's line starts with.
+pub fn indent_of(text: &str, offset: usize) -> &str {
+    let line = &text[line_start(text, offset)..];
+    &line[..line.len() - line.trim_start_matches(' ').len()]
+}
+
+/// Text from the middle of a line on, with the first line's indentation taken off the others.
+pub fn unindented(text: &str, start: usize, end: usize) -> String {
+    let first = &text[line_start(text, start)..start];
+    let indent = &first[..first.len() - first.trim_start().len()];
+    let mut out = String::new();
+    for line in text.get(start..end).unwrap_or("").trim_end().lines() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line.strip_prefix(indent).unwrap_or(line));
+    }
+    out
+}
